@@ -1,0 +1,71 @@
+# KasmVNC server configuration for agent-box.
+# Listens on loopback only; box-viewer fronts it on :6080 with origin/framing
+# checks and injects HTTP Basic Auth using /data/vnc/kasmpasswd.
+desktop:
+  resolution:
+    width: 1280
+    height: 800
+  allow_resize: true
+  pixel_depth: 24
+  gpu:
+    hw3d: false
+
+network:
+  protocol: http
+  interface: 127.0.0.1
+  websocket_port: 6081
+  use_ipv4: true
+  use_ipv6: false
+  udp:
+    public_ip: 127.0.0.1
+    port: auto
+  ssl:
+    require_ssl: false
+
+user_session:
+  session_type: shared
+  new_session_disconnects_existing_exclusive_session: false
+  concurrent_connections_prompt: false
+  idle_timeout: never
+
+data_loss_prevention:
+  clipboard:
+    delay_between_operations: none
+    allow_mimetypes:
+      - chromium/x-web-custom-data
+      - text/html
+      - image/png
+    server_to_client:
+      enabled: true
+      size: unlimited
+      primary_clipboard_enabled: false
+    client_to_server:
+      enabled: true
+      size: unlimited
+
+runtime_configuration:
+  allow_client_to_override_kasm_server_settings: true
+  allow_override_standard_vnc_server_settings: true
+  allow_override_list:
+    - pointer.enabled
+    - data_loss_prevention.clipboard.server_to_client.enabled
+    - data_loss_prevention.clipboard.client_to_server.enabled
+    - data_loss_prevention.clipboard.server_to_client.primary_clipboard_enabled
+
+logging:
+  log_writer_name: all
+  log_dest: logfile
+  level: 30
+
+server:
+  http:
+    headers:
+      - Cross-Origin-Embedder-Policy=require-corp
+      - Cross-Origin-Opener-Policy=same-origin
+      - X-Frame-Options=DENY
+    httpd_directory: /usr/share/kasmvnc/www
+  advanced:
+    kasm_password_file: ${HOME}/.kasmpasswd
+
+command_line:
+  prompt: false

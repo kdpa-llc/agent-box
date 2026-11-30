@@ -1,0 +1,340 @@
+#!/usr/bin/env python3
+"""Gatekeeper proxy in front of KasmVNC inside the box.
+
+KasmVNC listens on 127.0.0.1:6081 with HTTP Basic Auth. This proxy listens on
+0.0.0.0:6080 and:
+- blocks framing (X-Frame-Options: DENY, frame-ancestors 'none', Sec-Fetch-Dest);
+- blocks cross-origin requests and WebSocket hijacking (Origin must match Host);
+- issues an HttpOnly, SameSite=Strict session cookie on top-level GET / so the
+  user doesn't hit a Basic Auth dialog, while requiring that cookie (or Basic
+  Auth) on assets and WebSockets;
+- injects KasmVNC's Basic Auth header on validated requests;
+- tracks active WebSocket viewer connections in /tmp/box-viewers for the idle
+  watchdog and box-tidy.
+"""
+import asyncio
+import base64
+import hashlib
+import hmac
+import http.cookies
+import os
+import socket
+import urllib.parse
+
+LISTEN = ("0.0.0.0", int(os.environ.get("VIEWER_PORT", 6080)))
+UPSTREAM = ("127.0.0.1", int(os.environ.get("KASMVNC_PORT", 6081)))
+PASS_FILE = os.environ.get("VNC_PASS_FILE", "/data/vnc/password")
+VIEWERS_FILE = os.environ.get("VIEWERS_FILE", "/tmp/box-viewers")
+COOKIE_NAME = "abx_vnc"
+ENTRY_PATHS = frozenset(("/", "/index.html", "/vnc.html"))
+FRAME_DESTS = frozenset(("iframe", "frame", "embed", "object", "fencedframe"))
+MAX_HEADER_BYTES = 32768
+
+active_viewers = 0
+
+
+def load_secrets():
+    with open(PASS_FILE, "r", encoding="utf-8") as f:
+        password = f.read().strip()
+    if not password:
+        raise RuntimeError(f"empty viewer password in {PASS_FILE}")
+    basic = "Basic " + base64.b64encode(f"agent:{password}".encode()).decode("ascii")
+    token = hashlib.sha256(f"abx-viewer:{password}".encode()).hexdigest()
+    return basic, token
+
+
+UPSTREAM_AUTH, COOKIE_TOKEN = load_secrets()
+
+
+def write_viewers(count):
+    tmp = f"{VIEWERS_FILE}.{os.getpid()}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(f"{count}\n")
+        os.replace(tmp, VIEWERS_FILE)
+    except OSError:
+        pass
+
+
+def normalize_host(host, scheme=""):
+    host = (host or "").strip().lower()
+    if not host:
+        return ""
+    if scheme == "http" and host.endswith(":80"):
+        return host[:-3]
+    if scheme == "https" and host.endswith(":443"):
+        return host[:-4]
+    return host
+
+
+def expected_host(headers):
+    fwd = headers.get("x-forwarded-host", "")
+    raw = fwd.split(",", 1)[0].strip() if fwd else headers.get("host", "")
+    return raw.strip().lower()
+
+
+def origin_matches(origin, host):
+    if not origin or not host:
+        return False
+    parsed = urllib.parse.urlparse(origin)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return False
+    return normalize_host(parsed.netloc, parsed.scheme) == normalize_host(host, parsed.scheme)
+
+
+def has_valid_auth(headers):
+    auth = headers.get("authorization", "")
+    if auth and hmac.compare_digest(auth, UPSTREAM_AUTH):
+        return True
+    raw_cookie = headers.get("cookie", "")
+    if not raw_cookie:
+        return False
+    jar = http.cookies.SimpleCookie()
+    try:
+        jar.load(raw_cookie)
+    except http.cookies.CookieError:
+        return False
+    morsel = jar.get(COOKIE_NAME)
+    return bool(morsel and hmac.compare_digest(morsel.value, COOKIE_TOKEN))
+
+
+def send_error(writer, status, body):
+    data = body.encode("utf-8")
+    writer.write(
+        f"HTTP/1.1 {status}\r\n"
+        f"Content-Type: text/plain; charset=utf-8\r\n"
+        f"Content-Length: {len(data)}\r\n"
+        f"X-Frame-Options: DENY\r\n"
+        f"Content-Security-Policy: frame-ancestors 'none'\r\n"
+        f"Cache-Control: no-store\r\n"
+        f"Connection: close\r\n\r\n".encode("ascii")
+        + data
+    )
+
+
+def set_nodelay(writer):
+    sock = writer.get_extra_info("socket")
+    if sock is not None:
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+
+
+async def read_head(reader):
+    buf = bytearray()
+    while b"\r\n\r\n" not in buf:
+        chunk = await asyncio.wait_for(reader.read(4096), 15)
+        if not chunk:
+            return None, b""
+        buf.extend(chunk)
+        if len(buf) > MAX_HEADER_BYTES:
+            return None, b""
+    sep = buf.index(b"\r\n\r\n")
+    return bytes(buf[:sep]), bytes(buf[sep + 4 :])
+
+
+def parse_headers(head_bytes):
+    lines = head_bytes.decode("latin-1").split("\r\n")
+    if not lines:
+        return None, None, []
+    parts = lines[0].split(" ", 2)
+    if len(parts) != 3:
+        return None, None, []
+    header_list = []
+    header_map = {}
+    for line in lines[1:]:
+        if ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        v = v.strip()
+        header_list.append((k.strip(), v))
+        kl = k.strip().lower()
+        if kl in header_map:
+            header_map[kl] = f"{header_map[kl]}, {v}"
+        else:
+            header_map[kl] = v
+    return parts, header_map, header_list
+
+
+async def pipe(reader, writer):
+    try:
+        while data := await reader.read(65536):
+            writer.write(data)
+            await writer.drain()
+    except (ConnectionError, asyncio.CancelledError, OSError):
+        pass
+    finally:
+        try:
+            writer.close()
+        except Exception:
+            pass
+
+
+async def handle(client_r, client_w):
+    global active_viewers
+    set_nodelay(client_w)
+    up_w = None
+    counted = False
+    try:
+        head_bytes, rest = await read_head(client_r)
+        if head_bytes is None:
+            return
+        req_parts, headers, header_list = parse_headers(head_bytes)
+        if req_parts is None:
+            send_error(client_w, "400 Bad Request", "Bad request\n")
+            await client_w.drain()
+            return
+
+        method, target, version = req_parts
+        path = urllib.parse.urlsplit(target).path
+        host = expected_host(headers)
+        origin = headers.get("origin", "")
+        fetch_dest = headers.get("sec-fetch-dest", "").lower()
+        fetch_mode = headers.get("sec-fetch-mode", "").lower()
+        fetch_site = headers.get("sec-fetch-site", "").lower()
+        is_ws = "websocket" in headers.get("upgrade", "").lower()
+        is_entry = method in ("GET", "HEAD") and path in ENTRY_PATHS and not is_ws
+
+        if fetch_dest in FRAME_DESTS:
+            send_error(client_w, "403 Forbidden", "Open the agent box viewer in its own tab.\n")
+            await client_w.drain()
+            return
+
+        if origin and not origin_matches(origin, host):
+            send_error(client_w, "403 Forbidden", "Cross-origin viewer access is blocked.\n")
+            await client_w.drain()
+            return
+
+        if is_ws:
+            if not origin or not origin_matches(origin, host) or fetch_site == "cross-site":
+                send_error(client_w, "403 Forbidden", "Cross-origin WebSocket is blocked.\n")
+                await client_w.drain()
+                return
+            if not has_valid_auth(headers):
+                send_error(client_w, "401 Unauthorized", "Open the viewer root page first.\n")
+                await client_w.drain()
+                return
+        elif is_entry:
+            if fetch_mode and fetch_mode != "navigate":
+                send_error(client_w, "403 Forbidden", "Open the agent box viewer in its own tab.\n")
+                await client_w.drain()
+                return
+        else:
+            if fetch_site == "cross-site":
+                send_error(client_w, "403 Forbidden", "Cross-site viewer request is blocked.\n")
+                await client_w.drain()
+                return
+            if not has_valid_auth(headers):
+                send_error(client_w, "401 Unauthorized", "Open the viewer root page first.\n")
+                await client_w.drain()
+                return
+
+        try:
+            up_r, up_w = await asyncio.wait_for(asyncio.open_connection(*UPSTREAM), 5)
+        except (OSError, asyncio.TimeoutError):
+            send_error(client_w, "502 Bad Gateway", "KasmVNC is starting.\n")
+            await client_w.drain()
+            return
+        set_nodelay(up_w)
+
+        out_headers = [f"{method} {target} {version}"]
+        for k, v in header_list:
+            kl = k.lower()
+            if kl in ("authorization", "cookie"):
+                continue
+            if kl == "connection" and not is_ws:
+                continue
+            out_headers.append(f"{k}: {v}")
+        out_headers.append(f"Authorization: {UPSTREAM_AUTH}")
+        if not is_ws:
+            out_headers.append("Connection: close")
+        up_w.write(("\r\n".join(out_headers) + "\r\n\r\n").encode("latin-1"))
+        if rest:
+            up_w.write(rest)
+        await up_w.drain()
+
+        if is_ws:
+            resp_head, resp_rest = await read_head(up_r)
+            if resp_head is None:
+                return
+            first_line = resp_head.split(b"\r\n", 1)[0].decode("latin-1", "replace")
+            client_w.write(resp_head + b"\r\n\r\n")
+            if resp_rest:
+                client_w.write(resp_rest)
+            await client_w.drain()
+            if " 101 " in first_line:
+                active_viewers += 1
+                counted = True
+                write_viewers(active_viewers)
+                await asyncio.gather(pipe(client_r, up_w), pipe(up_r, client_w))
+            else:
+                await pipe(up_r, client_w)
+            return
+
+        # Normal HTTP request: forward body (if any), then rewrite response headers.
+        cl = headers.get("content-length")
+        if cl and cl.isdigit():
+            remaining = int(cl) - len(rest)
+            while remaining > 0:
+                chunk = await asyncio.wait_for(client_r.read(min(65536, remaining)), 15)
+                if not chunk:
+                    break
+                up_w.write(chunk)
+                await up_w.drain()
+                remaining -= len(chunk)
+
+        resp_head, resp_rest = await read_head(up_r)
+        if resp_head is None:
+            return
+        resp_lines = resp_head.decode("latin-1").split("\r\n")
+        status_line = resp_lines[0]
+        rewritten = [status_line]
+        seen = set()
+        for line in resp_lines[1:]:
+            if ":" not in line:
+                continue
+            k, v = line.split(":", 1)
+            kl = k.strip().lower()
+            if kl in ("connection", "keep-alive", "x-frame-options", "content-security-policy", "referrer-policy"):
+                continue
+            seen.add(kl)
+            rewritten.append(f"{k.strip()}: {v.strip()}")
+        rewritten.append("X-Frame-Options: DENY")
+        rewritten.append("Content-Security-Policy: frame-ancestors 'none'")
+        rewritten.append("Referrer-Policy: no-referrer")
+        rewritten.append("Connection: close")
+        if is_entry and status_line.startswith("HTTP/1.") and (" 200 " in status_line or " 304 " in status_line):
+            proto = headers.get("x-forwarded-proto", "").split(",", 1)[0].strip().lower()
+            secure = "; Secure" if proto == "https" else ""
+            rewritten.append(
+                f"Set-Cookie: {COOKIE_NAME}={COOKIE_TOKEN}; Path=/; HttpOnly; SameSite=Strict{secure}"
+            )
+        client_w.write(("\r\n".join(rewritten) + "\r\n\r\n").encode("latin-1"))
+        if resp_rest:
+            client_w.write(resp_rest)
+        await client_w.drain()
+        await pipe(up_r, client_w)
+    except (ConnectionError, asyncio.TimeoutError, asyncio.CancelledError, OSError):
+        pass
+    finally:
+        if counted:
+            active_viewers = max(0, active_viewers - 1)
+            write_viewers(active_viewers)
+        for w in (up_w, client_w):
+            if w is not None:
+                try:
+                    w.close()
+                except Exception:
+                    pass
+
+
+async def main():
+    write_viewers(0)
+    server = await asyncio.start_server(handle, *LISTEN, reuse_address=True)
+    async with server:
+        await server.serve_forever()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
