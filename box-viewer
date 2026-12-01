@@ -14,10 +14,10 @@ KasmVNC listens on 127.0.0.1:6081 with HTTP Basic Auth. This proxy listens on
 """
 import asyncio
 import base64
-import hashlib
 import hmac
 import http.cookies
 import os
+import secrets
 import socket
 import urllib.parse
 
@@ -39,8 +39,7 @@ def load_secrets():
     if not password:
         raise RuntimeError(f"empty viewer password in {PASS_FILE}")
     basic = "Basic " + base64.b64encode(f"agent:{password}".encode()).decode("ascii")
-    token = hashlib.sha256(f"abx-viewer:{password}".encode()).hexdigest()
-    return basic, token
+    return basic, secrets.token_hex(32)
 
 
 UPSTREAM_AUTH, COOKIE_TOKEN = load_secrets()
