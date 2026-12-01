@@ -16,6 +16,7 @@
     "box-vault",
     "box-type",
     "box-tidy",
+    "box-viewer",
     "box-pick.mjs",
     "box-door.py",
     "chromium-seccomp.json",
@@ -48,7 +49,7 @@
     "playwright",
     "claude-code",
     "codex",
-    "novnc",
+    "kasmvnc",
     "keepassxc"
   ],
   "repository": {

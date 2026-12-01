@@ -270,11 +270,10 @@ def cmd_pressure(args):
 
 def viewer_connected():
     try:
-        out = subprocess.run(["ss", "-Htn", "state", "established", "( sport = :5900 )"],
-                             capture_output=True, text=True, timeout=5).stdout
-        return bool(out.strip())
-    except Exception:
-        return True   # can't tell: assume someone is watching
+        with open("/tmp/box-viewers") as f:
+            return int(f.read().strip() or 0) > 0
+    except (OSError, ValueError):
+        return False
 
 
 def cmd_watch(_):

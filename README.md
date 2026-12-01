@@ -126,7 +126,7 @@ playwright-cli -s=my-task detach              # leaves the browser running for o
 
 ## 📱 Watch and take over
 
-- **On the same machine:** open http://127.0.0.1:6080/. The viewer has a password, so web pages you visit can't connect to it; this address passes it on for you, so bookmark the address itself.
+- **On the same machine:** open http://127.0.0.1:6080/. The viewer runs [KasmVNC][kasmvnc]: in Chrome it syncs copy-paste (text and images) seamlessly, maps macOS `⌘C`/`⌘V` shortcuts, and resizes the desktop to fit your window. The viewer blocks framing and cross-origin connections, so bookmark the address itself.
 - **From your phone:** install Tailscale on the phone and the machine, signed in to the same account. Then run this once on the machine (on Linux, the command is just `tailscale`). It makes the viewer reachable from your own devices only, not from the internet:
 
   ```bash
@@ -152,15 +152,15 @@ playwright-cli -s=my-task detach              # leaves the browser running for o
                                                         ▼
                                   ┌──────────── the box ────────────┐
                                   │ Chromium · KeePassXC · taskbar  │
-                                  │ Xvfb screen · Openbox           │
-                                  │ x11vnc ──► noVNC                │
+                                  │ KasmVNC screen · Openbox        │
+                                  │ box-viewer (auth + origin gate) │
                                   └────────────────┬────────────────┘
                                                    │
  You ── browser or phone ──► 127.0.0.1:6080 (viewer) ◄┘
 ```
 
-- **The box** is one Debian container on its own network: a virtual screen (Xvfb), a light window manager (Openbox), a taskbar (tint2), Chromium and KeePassXC.
-- **Agents** reach Chromium's remote-control port (CDP) on 127.0.0.1:9222. **You** reach the desktop through noVNC on 127.0.0.1:6080, with a password its own start page fills in.
+- **The box** is one Debian container on its own network: a KasmVNC virtual screen and web viewer, a light window manager (Openbox), a taskbar (tint2), Chromium and KeePassXC.
+- **Agents** reach Chromium's remote-control port (CDP) on 127.0.0.1:9222. **You** reach the desktop through KasmVNC on 127.0.0.1:6080, fronted by `box-viewer` for origin, framing and session-cookie checks.
 - **Storage:** the browser profile, its last session, downloads and the vault live in a volume (`agent-box-data`) that outlives the box.
 - **Idle stop:** a watchdog counts viewer connections, browser-control traffic and holds. After 20 quiet minutes it quits Chromium cleanly, so logins are saved, and the box exits.
 - **Tab cleanup:** every agent shares the box's memory, and a tab left open by a finished or crashed agent stays there. `box-tidy` watches from inside the box. When less than 15% of memory is free, it closes the tabs that have been idle longest, one at a time, until 25% is free. Every few minutes it also closes tabs idle for three hours, unless a person is connected to the viewer. Idle means the address and title haven't changed. It never closes a tab that holds something typed into a form, and never the last tab. Each closure goes to `agent-box logs` and `agent-box tidy log` with the address, so the tab can be opened again. If memory still runs out, `earlyoom` stops the single hungriest tab, which shows "Aw, Snap", instead of letting the whole box freeze.
@@ -175,8 +175,9 @@ playwright-cli -s=my-task detach              # leaves the browser running for o
 | `box-vault`                           | The password vault inside the box (KeePassXC)                         |
 | `box-type`                            | Types a vault entry into the right page and field, over CDP           |
 | `box-tidy`                            | Lists tabs and closes idle ones, by age or when memory runs short     |
+| `box-viewer`                          | Same-origin and anti-framing gatekeeper in front of KasmVNC           |
 | `box-quit-browser`                    | Closes Chromium cleanly; a plain stop signal kills it before it saves |
-| `desktop/`                            | Taskbar and KeePassXC settings                                        |
+| `desktop/`                            | Taskbar, KeePassXC and KasmVNC settings                               |
 | `chromium-seccomp.json`               | Lets Chromium keep its sandbox under Docker and Podman; regenerate it with `npm run update:seccomp` |
 | `box-door.py`, `agent-box-door.plist` | The optional front door on macOS (`agent-box door on`)                |
 | `tests/smoke.sh`                      | End-to-end test on a real box                                         |
@@ -252,7 +253,7 @@ Measured on an Apple silicon Mac.
 ## 🛡️ Security and privacy
 
 - Browser control (CDP) and the viewer are published on 127.0.0.1 only, and the box sits on its own container network, so other containers can't reach them. Any program on the machine itself can use browser control; don't forward or publish those ports.
-- The viewer has a password. Its start page passes it on only when opened in its own tab, never inside another page's frame, so web pages you visit can't connect to the box or show it to you in a frame.
+- The viewer requires HTTP Basic Auth on KasmVNC itself and is fronted by `box-viewer`, which blocks framing (`X-Frame-Options: DENY`, `frame-ancestors 'none'`), rejects cross-origin WebSockets, and issues an `HttpOnly; SameSite=Strict` session cookie only to a top-level tab navigation. So web pages you visit can't connect to the box or show it to you in a frame.
 - Tailscale Serve makes the viewer reachable on your tailnet only, not the internet: every device and person your tailnet's access rules allow. Don't use Tailscale Funnel or a public tunnel for it.
 - The vault keeps passwords out of agents' context and logs, but agents that control the box can still get at them. Store only accounts you'd be fine with an agent using.
 - `type-secret` types only into a field of the right kind, on the site saved with the entry; it refuses look-alike sites. Page snapshots show the text of password fields, so it empties that page's password fields about 3 seconds after typing.
@@ -350,7 +351,7 @@ Open source grows through the people who try it, share it, and improve it. If Ag
 
 ## 🙏 Acknowledgments
 
-Built on [Apple's container][apple-container], [Playwright][playwright] and [playwright-cli][playwright-cli], [noVNC][novnc], [KeePassXC][keepassxc] and [Debian][debian] • Inspired by [Anthropic's computer-use demo][anthropic-computer-use] and [E2B's desktop sandbox][e2b-desktop]
+Built on [Apple's container][apple-container], [Playwright][playwright] and [playwright-cli][playwright-cli], [KasmVNC][kasmvnc], [KeePassXC][keepassxc] and [Debian][debian] • Inspired by [Anthropic's computer-use demo][anthropic-computer-use] and [E2B's desktop sandbox][e2b-desktop]
 
 ---
 
@@ -407,7 +408,7 @@ Made with ❤️ by KDPA
 [apple-container]: https://github.com/apple/container
 [playwright]: https://playwright.dev/
 [playwright-cli]: https://github.com/microsoft/playwright-cli
-[novnc]: https://novnc.com/
+[kasmvnc]: https://www.kasmweb.com/kasmvnc
 [keepassxc]: https://keepassxc.org/
 [debian]: https://www.debian.org/
 [anthropic-computer-use]: https://github.com/anthropics/claude-quickstarts/tree/main/computer-use-demo
