@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file. See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [1.5.0](https://github.com/kdpa-llc/agent-box/compare/v1.4.0...v1.5.0) (2026-12-01)
+
+### Features
+
+* **viewer:** replace noVNC with KasmVNC ([#12](https://github.com/kdpa-llc/agent-box/issues/12)) ([9d41f7f](https://github.com/kdpa-llc/agent-box/commit/9d41f7f85d52e8858c895ba601ed05a0f3b3b78b))
+
 ## [1.4.0](https://github.com/kdpa-llc/agent-box/compare/v1.3.0...v1.4.0) (2026-11-14)
 
 ### Features
