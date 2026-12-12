@@ -42,10 +42,6 @@ jobs:
       - name: Check the login broker
         run: npm run test:broker
 
-      # In a headless Chrome, which GitHub's Ubuntu runners have.
-      - name: Check the sign-in app on desktop and mobile
-        run: npm run test:app
-
       - name: Check release notes
         run: npm run check:release-notes
 
@@ -127,6 +123,17 @@ jobs:
 
       - name: Smoke test
         run: tests/smoke.sh
+
+      # Use the Chromium we just built. The app, broker and fake site only need
+      # loopback. Mount the runner's Node 22 so it stays out of the box image.
+      - name: Check the sign-in app on desktop and mobile
+        if: matrix.runtime == 'docker' && matrix.arch == 'x64'
+        run: |
+          image=$(docker image ls --quiet agent-box)
+          test -n "$image"
+          docker run --rm --init --network none --shm-size=256m -e CHROME_BIN=/usr/bin/chromium \
+            -v "$(command -v node):/usr/local/bin/node:ro" -v "$PWD:/test:ro" \
+            --entrypoint /usr/local/bin/node "$image" /test/tests/app-check.mjs
 
       - name: Uninstall
         run: |

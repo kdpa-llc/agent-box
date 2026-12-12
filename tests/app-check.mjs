@@ -23,6 +23,7 @@ for (const candidate of candidates) {
   if (candidate.includes('/')) { try { await access(candidate); chrome = candidate; break; } catch {} }
   else if (spawnSync('which', [candidate]).status === 0) { chrome = candidate; break; }
 }
+if (!chrome && process.env.CHROME_BIN) throw Error('Cannot find the browser specified by CHROME_BIN.');
 if (!chrome) { console.log('SKIP app-check: no Chrome or Chromium found. Set CHROME_BIN to run it.'); process.exit(0); }
 if (!globalThis.WebSocket) throw Error('app-check needs Node 22 or newer with built-in WebSocket.');
 const scratch = await mkdtemp(join(tmpdir(), 'agent-box-app-check-'));
@@ -36,12 +37,15 @@ async function until(read, describe, timeout = 7000) {
 }
 function launch(command, args, pattern, stream) {
   const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'] }); children.push(child);
-  let diagnostic = ''; child.stderr.on('data', bytes => { diagnostic += bytes; });
+  let diagnostic = ''; child.stderr.on('data', bytes => { diagnostic = (diagnostic + bytes).slice(-2000); });
   let output = ''; child[stream].on('data', bytes => { output += bytes; });
   return until(() => {
-    if (child.exitCode !== null) throw Error(`${command} exited: ${output} ${diagnostic}`);
+    if (child.exitCode !== null || child.signalCode) throw Error(`${command} exited (${child.signalCode ?? child.exitCode})`);
     return output.match(pattern)?.[1];
-  }, 'start ' + command);
+  }, 'start ' + command, 15000).catch(error => {
+    if (diagnostic) error.message += '\n' + diagnostic;
+    throw error;
+  });
 }
 const call = (method, params = {}, sessionId) => {
   const id = ++next;
@@ -351,7 +355,7 @@ process.stdin.on('end', () => {
 } finally {
   ws?.close();
   await Promise.all(children.map(child => new Promise(resolve => {
-    if (child.exitCode !== null) return resolve();
+    if (child.exitCode !== null || child.signalCode) return resolve();
     child.once('exit', resolve); child.kill('SIGTERM');
     const timer = setTimeout(() => child.kill('SIGKILL'), 3000); timer.unref();
   })));
