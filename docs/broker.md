@@ -1,39 +1,40 @@
-# The login broker and the phone app
+# The login broker and the sign-in app
 
 How an agent asks the user for a sign-in, and how the answer reaches the box. This file is the
 contract between the broker (`box-broker.mjs`), the command (`agent-box login`, `agent-box broker`)
-and the phone app (`app/`). Change it in the same commit as the code.
+and the sign-in app (`app/`). Change it in the same commit as the code.
 
 ## What it does
 
 An agent that reaches a sign-in page runs `agent-box login <site>`. The broker, a small service on
-the machine that runs the box, sends a notification to the user's phone. The user opens the Agent
+the machine that runs the box, sends a notification to the user's paired devices. The user opens the Agent
 Box app, fills the username and password (the iPhone keyboard can fill them from a password
 manager) and taps Send. The broker types them into the page in the box. The values are used once
 and never stored, and they never reach the agent's output.
 
-Three kinds of request:
+The app handles four kinds of request.
 
 | Kind          | The app shows                                   | The agent then                                  |
 | ------------- | ----------------------------------------------- | ----------------------------------------------- |
 | `credentials` | Username and password fields, Send, Deny        | types each into the field it clicked            |
 | `code`        | One field for a code sent by text, email or app | has it typed into the focused code field        |
+| `approval`    | Requested action, Allow once, Deny              | acts only on explicit approval                  |
 | `handoff`     | What to do, a link to the live view, Done, Can't | continues once the user taps Done               |
 
 ## Parts
 
 - **`box-broker.mjs`**: Node, no dependencies. `node box-broker.mjs run` is the service. The same
   file (or a sibling) holds the client that `agent-box login` and `agent-box broker` call.
-- **Phone listener**: HTTP on `127.0.0.1:$BOX_BROKER_PORT` (default 6070). It serves the app's
+- **App listener**: HTTP on `127.0.0.1:$BOX_BROKER_PORT` (default 6070). It serves the app's
   files and `/api/*`. Tailscale Serve publishes it to the user's own devices:
   `tailscale serve --bg --https=8444 http://127.0.0.1:6070`.
 - **Agent listener**: HTTP on a Unix socket, `$BOX_BROKER_DIR/agent.sock` (mode 600). Only programs
   of the same user can reach it. Web pages and other devices can't, so they can't create requests.
 - **State**: `$BOX_BROKER_DIR/state.json` (mode 600, folder mode 700). `BOX_BROKER_DIR` defaults to
-  `${XDG_CONFIG_HOME:-$HOME/.config}/agent-box/broker`. It holds the push keys, the paired phones
+  `${XDG_CONFIG_HOME:-$HOME/.config}/agent-box/broker`. It holds the push keys, the paired devices
   (token hashes, push subscriptions) and the history. Requests and the values typed for them live
   in memory only.
-- **`app/`**: the phone app, plain HTML, CSS and JavaScript with no build step:
+- **`app/`**: the sign-in app, plain HTML, CSS and JavaScript with no build step:
   `index.html`, `app.css`, `app.js`, `sw.js`, `manifest.webmanifest`, `icon-180.png`,
   `icon-192.png`, `icon-512.png`.
 
@@ -79,7 +80,10 @@ A value is a username, a password or a code that the user sent.
 - `page`: what the broker itself saw in the box for that site, the title and the address without
   its query or fragment. The app shows it, so the user sees the real page and not the agent's word.
 - `agent`: an optional label, at most 60 characters. `note`: at most 200 characters, required for
-  `handoff`. `viewerUrl`: `handoff` only, an `https://` address or `http://127.0.0.1…`, or null.
+  `approval` and `handoff`. Keep secrets out of both fields.
+- `viewerUrl` is the published viewer address, or null. The local app uses the broker's
+  `localViewerPort` on 127.0.0.1. A remote app accepts only the HTTPS root of its own host on
+  port 8443. An approval has no viewer link.
 - Times are milliseconds since 1970. A request expires `BOX_BROKER_REQUEST_MINUTES` (default 30)
   after it was made.
 
@@ -87,9 +91,11 @@ Status:
 
 | Status      | Meaning                                                                    |
 | ----------- | -------------------------------------------------------------------------- |
-| `pending`   | Waiting for the phone                                                      |
+| `pending`   | Waiting for a device                                                      |
 | `ready`     | Answered; values are held until the agent has them typed (`credentials`, `code`) |
 | `done`      | The password or code was typed, or the user tapped Done                    |
+| `approved`  | The user allowed one specific action                                        |
+| `handled`   | The user finished a login or code in the viewer                            |
 | `unused`    | Answered, but the hold ran out before the password or code was typed       |
 | `denied`    | The user tapped Deny or Can't                                              |
 | `expired`   | Nobody answered in time                                                    |
@@ -109,17 +115,23 @@ JSON in and out. Errors are `{ "error": "<code>", "detail": "<plain sentence>" }
 
 Returns `{ "request": Request }`: 201 for a new one, 200 when a `pending` or `ready` request of the
 same kind and site exists, which is returned as it is with no second notification. It also returns
-200 with a request of the same kind and site that ended `denied`, `expired` or `done` in the last
+200 with a request of the same kind and site that ended `denied`, `expired`, `handled` or `done` in the last
 30 minutes when no agent response has carried that end yet. That one is returned once, so an agent
 that stopped waiting (exit 75) still learns the answer by running the same command. Before making
 a new request the broker checks, and fails without notifying anyone:
 
-- 409 `no_device`: no phone is paired.
+- 409 `no_device`: no device is paired.
 - 503 `box_unreachable`: `http://127.0.0.1:$BOX_CDP_PORT/json/list` doesn't answer.
 - 422 `no_page`: no page in the box is on that site. The agent must open the sign-in page first.
 - 422 `invalid`: a bad kind, site, note or viewerUrl.
 
-A new request sends a push notification to every paired phone that has notifications on.
+For approvals and handoffs, the normalized host, label and note must all match for a retry.
+An approval requires a page on that exact normalized host. An unseen `approved` result stays
+available only until the original request deadline. A single caller can receive it, even when
+several are waiting. A second read by ID gets 409 `already_used`. A new command after delivery
+asks again. The history records the site and decision, with no action text.
+
+A new request sends a push notification to every paired device that has notifications on.
 
 **`GET /agent/requests?site=<site>`** returns `{ "requests": [Request] }`: the `pending` and `ready`
 requests for that site (all sites without `site`). `agent-box login <site> --cancel` uses it.
@@ -152,7 +164,7 @@ the old one.
 
 **`POST /agent/push-test`** returns `{ "sent": <number>, "failed": <number> }`.
 
-## Phone API (TCP)
+## App API (TCP)
 
 JSON in and out, same error shape. Every `/api/*` request except `POST /api/pair` needs
 `Authorization: Bearer <token>`, else 401 `unauthorized`. Every POST needs
@@ -170,6 +182,7 @@ only its SHA-256 and compares in constant time.
 ```json
 {
   "rev": 42,
+  "localViewerPort": 6080,
   "version": "1.5.0",
   "device": { "id": "d_p4q8", "name": "iPhone" },
   "push": { "publicKey": "<base64url P-256 point>", "subscribed": true },
@@ -189,11 +202,16 @@ the app then takes the new `rev`.
 - `credentials`: `{ "username", "password" }`. The password must not be empty. The username may be.
 - `code`: `{ "code" }`, not empty.
 - `handoff`: `{}`.
+- `approval`: exactly `{ "allow": true }`. Empty or ambiguous responses cannot grant permission.
 
 Each value is at most 1024 characters. Returns `{ "ok": true }`. 404 `not_found`, 409 `not_pending`,
 422 `invalid`.
 
 **`POST /api/requests/<id>/deny`** `{}` returns `{ "ok": true }`. Same errors.
+
+**`POST /api/requests/<id>/handled`** accepts only `{}` on a pending `credentials` or `code`
+request. It returns `{ "ok": true }` and ends the request without holding or typing a value.
+Opening the viewer alone has no effect on the request.
 
 **`POST /api/push/subscribe`** `{ "subscription": <PushSubscription.toJSON()> }` returns
 `{ "ok": true }`. The endpoint must be `https` on a known push service: `*.push.apple.com`,
@@ -202,10 +220,10 @@ Each value is at most 1024 characters. Returns `{ "ok": true }`. 404 `not_found`
 `invalid`. The broker keeps the request's origin with the subscription, for notification links.
 
 **`POST /api/push/unsubscribe`** `{}` and **`POST /api/push/test`** `{}` return `{ "ok": true }`.
-The test answers 409 `not_subscribed` when this phone has no subscription, and 502 `push_failed`
+The test answers 409 `not_subscribed` when this device has no subscription, and 502 `push_failed`
 with the push service's status in `detail` when it fails.
 
-**`POST /api/unpair`** `{}` removes this phone and returns `{ "ok": true }`.
+**`POST /api/unpair`** `{}` removes this device and returns `{ "ok": true }`.
 
 Static files: `GET /` is `index.html`, and `GET /<name>` serves the files of `app/` listed under
 "Parts", nothing else (404 `not_found`; 405 for a method other than GET or HEAD). Every response carries `Cache-Control: no-cache`,
@@ -238,6 +256,7 @@ and which `sw.js` reads on other browsers:
 | ------------- | --------------- | ------------------------------------------------- |
 | `credentials` | Sign-in request | `<agent, or "An agent"> wants to sign in to <site>` |
 | `code`        | Code needed     | `<site> is asking for a code`                     |
+| `approval`    | Permission requested | `Review the request for <site>`                |
 | `handoff`     | Your turn       | `<site>: <note>`                                  |
 | test          | Agent Box       | `Notifications work.`                             |
 
@@ -266,6 +285,7 @@ agent-box login <site> [--as <label>] [--wait <seconds>]
 agent-box login <site> --username [--page <text>]
 agent-box login <site> --password [--no-enter] [--page <text>] [--keyboard]
 agent-box login <site> --code [--no-enter] [--as <label>] [--wait <seconds>] [--page <text>]
+agent-box login <site> --ask "<one action>" [--as <label>] [--wait <seconds>]
 agent-box login <site> --human "<what to do>" [--as <label>] [--wait <seconds>]
 agent-box login <site> --cancel
 ```
@@ -275,6 +295,7 @@ agent-box login <site> --cancel
 - `--username` and `--password` type the held value into the field the agent clicked.
 - `--code` asks for a code, waits, and types it into the focused code field. If the typing fails
   (exit 3, 4 or 5), the code stays held for its 120 seconds, and the same command types it again.
+- `--ask` reports a decision. Only an explicit Allow once returns 0. The agent performs the action.
 - `--human` asks the user to do a step in the live view, and exits 0 when they tap Done.
 - `--wait` is how long one call waits (default 100 seconds, at most 300). The request itself lives
   for 30 minutes, and the same command picks it up again.
@@ -285,14 +306,15 @@ Exit codes:
 
 | Code | Meaning                                                                         |
 | ---- | ------------------------------------------------------------------------------- |
-| 0    | Done: values are held, a value was typed, or the user tapped Done               |
+| 0    | Done: values are held, a value was typed, the user approved once or tapped Done               |
 | 2    | Wrong usage                                                                     |
 | 3    | No focused field of the right kind; nothing typed                               |
 | 4    | More than one page qualifies; add `--page`                                      |
 | 5    | No page on that site in the box (or the box isn't running), or the focused field is on another site |
 | 6    | The user denied it                                                              |
 | 7    | The request expired or was cancelled, or nothing is held for that site          |
-| 8    | The broker isn't running, or no phone is paired; use another way to sign in     |
+| 8    | The broker isn't running, or no device is paired; use another way to sign in     |
+| 9    | The user finished in live view. Check the page and skip typing.                    |
 | 75   | Still waiting for the user; run the same command again                          |
 
 For the user:
@@ -300,8 +322,8 @@ For the user:
 ```
 agent-box broker on        install and start the service (macOS: a launch agent)
 agent-box broker off       stop and remove it
-agent-box broker status    whether it runs, paired phones, the phone address
-agent-box broker pair      print a pairing code and the phone address
+agent-box broker status    whether it runs, paired devices, the app addresses
+agent-box broker pair      print a pairing code and the app addresses
 agent-box broker unpair <device id>|--all
 agent-box broker test      send a test notification
 agent-box broker run       run in the foreground (what the service runs)
@@ -310,16 +332,17 @@ agent-box broker run       run in the foreground (what the service runs)
 ## Settings
 
 Environment variables, read by the service and the client. `agent-box broker on` writes the first
-three into the launch agent.
+four into the launch agent.
 
 | Variable                       | Default                                           |
 | ------------------------------ | ------------------------------------------------- |
 | `BOX_BROKER_DIR`               | `${XDG_CONFIG_HOME:-$HOME/.config}/agent-box/broker`, at most 92 bytes (socket path limit) |
 | `BOX_BROKER_PORT`              | 6070                                              |
 | `BOX_CDP_PORT`                 | 9222, the box's browser control                   |
+| `BOX_VIEW_PORT`                | 6080, the local viewer                            |
 | `BOX_BROKER_HOLD_SECONDS`      | 300, how long a username and password are held    |
 | `BOX_BROKER_CODE_HOLD_SECONDS` | 120, how long a code is held                      |
-| `BOX_BROKER_REQUEST_MINUTES`   | 30, how long a request waits for the phone        |
+| `BOX_BROKER_REQUEST_MINUTES`   | 30, how long a request waits for the user        |
 | `BOX_BROKER_PAIR_MINUTES`      | 10, how long a pairing code works                 |
 | `BOX_BROKER_PUSH_HOSTS`        | none; extra push hosts, for tests                 |
 | `BOX_BROKER_TYPE_CMD`          | the `agent-box` next to the broker                |
@@ -328,12 +351,13 @@ three into the launch agent.
 
 Times may be fractions, so tests can use short ones. The log never holds a request body.
 
-## The phone app
+## The sign-in app
 
-One page, three views. It works at 320 pt wide and up, in light and dark, with the iPhone's safe
-areas, and as a Home Screen app (`display: standalone`).
+The app fits screens 320 pixels wide and up. At 820 pixels it puts notifications and history
+beside requests. On desktop a notification focuses the first form field or the approval card
+itself. Enter advances from username to password. On iPhone it works as a Home Screen app.
 
-- **Pair**, when there is no token: a field for the 8-character code and a field for the phone's
+- **Pair**, when there is no token: a field for the 8-character code and a field for the device's
   name. In a browser tab on an iPhone it first says how to add the app to the Home Screen, because
   notifications only work there and a Home Screen app has its own storage.
 - **Requests**, the home view: one card per pending request, then the history. With nothing
@@ -343,10 +367,12 @@ areas, and as a Home Screen app (`display: standalone`).
     (`autocomplete="current-password"`) so the keyboard offers the password manager, then Send and
     Deny. It says the login is used once and not saved.
   - `code`: one field (`autocomplete="one-time-code"`, `inputmode="numeric"`), Send and Deny.
+  - `approval` shows the action with Allow once and Deny.
+  - Login and code cards offer Open live view when available. Return to the form or confirm manual completion.
   - `handoff`: the note, Open live view (when `viewerUrl` is set), Done and Can't.
   - Each card shows when it expires. A notification opens `/#/r/<id>`, which brings that card
     into view.
-- **Settings**: notifications (turn on, send a test), the phone's name, Unpair, the version.
+- **Settings**: notifications (turn on, send a test), the device's name, Unpair, the version.
 
 The app keeps its token in `localStorage` under `agentbox.token`. It keeps no value anywhere: it
 clears a form as soon as it is sent, and never puts a value in an address or in storage. It follows
@@ -361,5 +387,5 @@ and `notificationclick` (focuses the app and goes to the link, or opens it). It 
 - A program running as the same user can create requests, and can read a password field in the box
   in the moment after it is filled. The app shows the page the broker saw, and `box-type` types
   only on that site and empties the field 3 seconds after a password.
-- Anyone with a paired phone can answer requests. Pairing needs a code that only a program on the
+- Anyone with a paired device can answer requests. Pairing needs a code that only a program on the
   machine can make.

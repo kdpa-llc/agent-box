@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // box-broker: the login broker. An agent that reaches a sign-in page runs
-// `agent-box login <site>`; the user's phone gets a notification, the user fills the
-// login in the phone app (app/), and the broker types it into the box. Values live in
+// `agent-box login <site>`; the user's paired devices get a notification, the user fills
+// the login in the app (app/), and the broker types it into the box. Values live in
 // this process's memory only, are used once, and never reach the agent.
 // The contract is docs/broker.md. Needs Node 20 or newer, and nothing else.
 //
@@ -37,6 +37,7 @@ const STATE = join(DIR, 'state.json');
 const PIDFILE = join(DIR, 'broker.pid');
 const LOGFILE = join(DIR, 'broker.log');
 const PORT = Math.trunc(number(env.BOX_BROKER_PORT, 6070));
+const VIEW_PORT = Math.trunc(number(env.BOX_VIEW_PORT, 6080));
 const CDP = `http://127.0.0.1:${Math.trunc(number(env.BOX_CDP_PORT, 9222))}`;
 // Times. The defaults are the contract's; tests shorten them.
 const HOLD_MS = number(env.BOX_BROKER_HOLD_SECONDS, 300) * 1000;
@@ -53,7 +54,7 @@ const BODY_MAX = 16 * 1024;
 const VALUE_MAX = 1024;
 const HISTORY_MAX = 200;
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-const KINDS = ['credentials', 'code', 'handoff'];
+const KINDS = ['credentials', 'code', 'handoff', 'approval'];
 const OPEN = ['pending', 'ready'];
 
 const random = (n, alphabet = 'abcdefghijklmnopqrstuvwxyz0123456789') => Array.from({ length: n }, () => alphabet[randomInt(alphabet.length)]).join('');
@@ -191,6 +192,10 @@ function sweep() {
 
 // What the agent sees of a request. A final status, once seen, isn't handed out again.
 function forAgent(r) {
+  // Two CLI calls can be waiting for the same answer. Only one gets permission.
+  if (r.status === 'approved' && (r.seen || Date.now() >= r.expiresAt)) {
+    refuse(409, 'already_used', 'this approval was already delivered or expired');
+  }
   if (!OPEN.includes(r.status)) r.seen = true;
   return { request: publicRequest(r) };
 }
@@ -227,15 +232,16 @@ async function boxPages() {
 }
 
 async function createRequest(body) {
-  if (!KINDS.includes(body.kind)) refuse(422, 'invalid', 'kind must be credentials, code or handoff');
+  if (!KINDS.includes(body.kind)) refuse(422, 'invalid', 'kind must be credentials, code, approval or handoff');
   const kind = body.kind;
   const site = typeof body.site === 'string' ? normHost(body.site) : '';
   if (!validSite(site)) refuse(422, 'invalid', 'site must be a host name such as github.com');
   const agent = text(body.agent, 60, 'agent');
   const note = text(body.note, 200, 'note');
   if (kind === 'handoff' && !note) refuse(422, 'invalid', 'a handoff needs a note that says what to do');
+  if (kind === 'approval' && !note) refuse(422, 'invalid', 'an approval needs a specific action');
   let viewerUrl = null;
-  if (kind === 'handoff' && body.viewerUrl) {
+  if (kind !== 'approval' && body.viewerUrl) {
     if (typeof body.viewerUrl !== 'string' || !viewerUrlOk(body.viewerUrl)) refuse(422, 'invalid', 'viewerUrl must be an https:// address or http://127.0.0.1');
     viewerUrl = body.viewerUrl;
   }
@@ -243,19 +249,23 @@ async function createRequest(body) {
   // whose end no agent has heard yet.
   const existing = () => {
     sweep();
-    const mine = requests.filter(r => r.kind === kind && sameSite(r.site, site));
-    return mine.find(r => OPEN.includes(r.status)) || mine.filter(r => !r.seen && ['denied', 'expired', 'done'].includes(r.status)).at(-1);
+    const mine = requests.filter(r => r.kind === kind && (kind === 'approval' || kind === 'handoff'
+      ? r.site === site && r.agent === agent && r.note === note : sameSite(r.site, site)));
+    return mine.find(r => OPEN.includes(r.status)) ||
+      mine.filter(r => !r.seen && (r.status === 'approved' ? Date.now() < r.expiresAt
+        : ['denied', 'expired', 'done', 'handled'].includes(r.status))).at(-1);
   };
   let found = existing();
   if (found) return [200, found];
-  if (!state.devices.length) refuse(409, 'no_device', 'no phone is paired');
-  const page = (await boxPages()).find(t => sameSite(hostOf(t.url), site));
+  if (!state.devices.length) refuse(409, 'no_device', 'no device is paired');
+  const page = (await boxPages()).find(t => kind === 'approval'
+    ? /^https?:\/\//i.test(t.url) && normHost(hostOf(t.url)) === site : sameSite(hostOf(t.url), site));
   if (!page) refuse(422, 'no_page', `no page in the box is on ${site}`);
   // Another call may have made the request, and the phone may even have answered it, while
   // this one looked at the box. So check again before making one.
   found = existing();
   if (found) return [200, found];
-  if (!state.devices.length) refuse(409, 'no_device', 'no phone is paired');
+  if (!state.devices.length) refuse(409, 'no_device', 'no device is paired');
   const u = new URL(page.url);
   const now = Date.now();
   const r = { id: `r_${random(8)}`, kind, site, page: { title: String(page.title || '').slice(0, 200), url: (u.origin + u.pathname).slice(0, 500) },
@@ -356,6 +366,7 @@ function notice(r) {
   const [title, body] = {
     credentials: ['Sign-in request', `${r.agent || 'An agent'} wants to sign in to ${r.site}`],
     code: ['Code needed', `${r.site} is asking for a code`],
+    approval: ['Permission requested', `Review the request for ${r.site}`],
     handoff: ['Your turn', `${r.site}: ${r.note}`],
   }[r.kind];
   return { title, body, tag: r.id, path: `/#/r/${r.id}` };
@@ -554,7 +565,7 @@ function originOf(req) {
 }
 
 function phoneState(device) {
-  return { rev, version: VERSION, device: { id: device.id, name: device.name },
+  return { rev, version: VERSION, localViewerPort: VIEW_PORT, device: { id: device.id, name: device.name },
     push: { publicKey: publicKeyOf(state.vapid), subscribed: !!device.push },
     requests: requests.filter(r => r.status === 'pending').sort((a, b) => a.createdAt - b.createdAt).map(publicRequest),
     history: state.history.slice(0, 30) };
@@ -569,7 +580,11 @@ function answer(r, body) {
     return v;
   };
   // Every field is checked before any is copied, so a refused answer leaves no Buffer behind.
-  if (r.kind === 'credentials') {
+  if (r.kind === 'approval') {
+    // An older app can send {} for a handoff. That must never grant permission.
+    if (body.allow !== true || Object.keys(body).length !== 1) refuse(422, 'invalid', 'choose Allow once or Deny');
+    finish(r, 'approved');
+  } else if (r.kind === 'credentials') {
     const password = checked(body.password, 'password', false);
     const username = checked(body.username, 'username', true);
     r.values = { username: Buffer.from(username, 'utf8'), password: Buffer.from(password, 'utf8') };
@@ -592,7 +607,7 @@ const phoneApi = handler(async (req, res) => {
   const body = post ? await readJson(req) : null;
   let m;
   if (post && path === '/api/pair') {
-    const name = text(body.name, 40, 'name') || 'Phone';
+    const name = text(body.name, 40, 'name') || 'Device';
     const now = Date.now();
     if (pairing && pairing.tries >= 5) refuse(429, 'too_many_tries', 'too many wrong codes; make a new one with agent-box broker pair');
     const given = typeof body.code === 'string' ? body.code.replace(/\s+/g, '').toUpperCase() : '';
@@ -610,7 +625,7 @@ const phoneApi = handler(async (req, res) => {
     return reply(res, 200, { deviceId: device.id, token });
   }
   const device = deviceFor(req);
-  if (!device) refuse(401, 'unauthorized', 'pair this phone first');
+  if (!device) refuse(401, 'unauthorized', 'pair this device first');
   sweep();
   if (req.method === 'GET' && path === '/api/state') {
     const q = query(req);
@@ -619,14 +634,20 @@ const phoneApi = handler(async (req, res) => {
       // A since above rev means the broker restarted: answer at once.
       await waitUntil(() => rev !== since, seconds(q.get('wait'), 25) * 1000, res);
     }
+    if (!state.devices.includes(device)) refuse(401, 'unauthorized', 'this device was unpaired');
     return reply(res, 200, phoneState(device));
   }
-  if (post && (m = path.match(/^\/api\/requests\/(r_[a-z0-9]{8})\/(answer|deny)$/))) {
+  if (post && (m = path.match(/^\/api\/requests\/(r_[a-z0-9]{8})\/(answer|deny|handled)$/))) {
     const r = requests.find(x => x.id === m[1]);
     if (!r) refuse(404, 'not_found', 'no such request');
     if (r.status !== 'pending') refuse(409, 'not_pending', `this request is ${r.status}`);
     if (m[2] === 'deny') finish(r, 'denied');
-    else answer(r, body);
+    else if (m[2] === 'handled') {
+      if (!['credentials', 'code'].includes(r.kind) || Object.keys(body).length) {
+        refuse(422, 'invalid', 'only a sign-in or code can be finished in the viewer');
+      }
+      finish(r, 'handled');
+    } else answer(r, body);
     return reply(res, 200, { ok: true });
   }
   if (post && path === '/api/push/subscribe') {
@@ -645,7 +666,7 @@ const phoneApi = handler(async (req, res) => {
     return reply(res, 200, { ok: true });
   }
   if (post && path === '/api/push/test') {
-    if (!device.push) refuse(409, 'not_subscribed', 'notifications are off on this phone');
+    if (!device.push) refuse(409, 'not_subscribed', 'notifications are off on this device');
     const status = await pushTo(device, TEST_NOTICE, 300);
     if (status < 200 || status > 299) refuse(502, 'push_failed', `the push service answered ${status || 'nothing'}`);
     return reply(res, 200, { ok: true });
@@ -701,7 +722,7 @@ async function runService() {
     process.exit(0);
   };
   for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, shutdown);
-  log(`${VERSION} on http://127.0.0.1:${PORT}/ (phone app) and ${SOCK} (agents); ${state.devices.length} phone(s) paired`);
+  log(`${VERSION} on http://127.0.0.1:${PORT}/ (sign-in app) and ${SOCK} (agents); ${state.devices.length} device(s) paired`);
 }
 
 // ================================================================================
@@ -730,15 +751,16 @@ const say = line => console.log(`agent-box: ${line}`);
 const warn = line => console.error(`agent-box: ${line}`);
 const stop = (code, line) => { (code === 0 ? say : warn)(line); process.exit(code); };
 const running = () => agentCall('GET', '/agent/status').then(r => r.status === 200 ? r.data : null, () => null);
-const pairedPhones = () => { try { return readState()?.devices?.length || 0; } catch { return 0; } };
-const appUrl = () => env.BOX_BROKER_APP_URL || `http://127.0.0.1:${PORT}/`;
+const pairedDevices = () => { try { return readState()?.devices?.length || 0; } catch { return 0; } };
+const localUrl = `http://127.0.0.1:${PORT}/`;
+const appUrl = () => env.BOX_BROKER_APP_URL || localUrl;
 // Where the phone opens the app: the published address, or where it will be once published.
 const phoneUrl = () => env.BOX_BROKER_APP_URL || (env.BOX_BROKER_TAILNET_HOST ? `https://${env.BOX_BROKER_TAILNET_HOST}:8444/` : "this machine's Tailscale address on port 8444");
 const serveCommand = () => `${env.BOX_BROKER_TS || 'tailscale'} serve --bg --https=8444 http://127.0.0.1:${PORT}`;
 const minutes = ms => { const m = Math.max(1, Math.round(ms / 60_000)); return `${m} minute${m === 1 ? '' : 's'}`; };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-// Start the service in the background, as `agent-box login` does when a phone is paired.
+// Start the service in the background, as `agent-box login` does when a device is paired.
 async function startInBackground() {
   checkSocketPath();
   prepareDir();
@@ -752,12 +774,12 @@ async function startInBackground() {
   return false;
 }
 
-const NO_PHONE = 'no phone is paired with the login broker, so the user can\'t be asked this way. Use another way to sign in (see the agent-box skill).';
+const NO_DEVICE = 'no device is paired with the login broker. Use another way to sign in (see the agent-box skill).';
 
 async function needBroker() {
   checkSocketPath();
   if (await running()) return;
-  if (!pairedPhones()) stop(8, NO_PHONE);
+  if (!pairedDevices()) stop(8, NO_DEVICE);
   if (!await startInBackground()) stop(8, `the login broker didn't start (see ${LOGFILE}). Use another way to sign in.`);
 }
 
@@ -778,6 +800,7 @@ function parseLogin(argv) {
     else if (a === '--code') modes.push('code');
     else if (a === '--cancel') modes.push('cancel');
     else if (a === '--human') { modes.push('handoff'); o.note = value(); }
+    else if (a === '--ask') { modes.push('approval'); o.note = value(); }
     else if (a === '--as') o.as = value();
     else if (a === '--wait') o.wait = value();
     else if (a === '--no-enter') o.enter = false;
@@ -787,16 +810,16 @@ function parseLogin(argv) {
     else if (o.site === null) o.site = a;
     else stop(2, 'give one site, such as github.com');
   }
-  if (modes.length > 1) stop(2, 'use one of --username, --password, --code, --human and --cancel');
+  if (modes.length > 1) stop(2, 'use one of --username, --password, --code, --ask, --human and --cancel');
   if (modes.length) o.mode = modes[0];
   if (!o.site) stop(2, LOGIN_USAGE);
   o.site = siteFrom(o.site);
   if (!validSite(o.site)) stop(2, `"${o.site}" isn't a site; give its host name, such as github.com`);
   if (!/^\d+$/.test(String(o.wait)) || Number(o.wait) > 300) stop(2, '--wait is a number of seconds from 0 to 300');
   o.wait = Number(o.wait);
+  if (o.mode === 'approval' && o.as?.trim().length > 60) stop(2, '--as takes at most 60 characters');
   if (o.as) o.as = o.as.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 60) || null;
-  if (o.note !== null && !o.note.trim()) stop(2, '--human needs what the user should do, in quotes');
-  if (o.note && o.note.length > 200) stop(2, '--human takes at most 200 characters');
+  if (o.note !== null && (!o.note.trim() || o.note.length > 200)) stop(2, 'describe the action in 1 to 200 characters');
   return o;
 }
 
@@ -804,32 +827,35 @@ const LOGIN_USAGE = `usage: agent-box login <site> [--as <label>] [--wait <secon
        agent-box login <site> --username [--page <text>]
        agent-box login <site> --password [--no-enter] [--page <text>] [--keyboard]
        agent-box login <site> --code [--no-enter] [--as <label>] [--wait <seconds>] [--page <text>]
+       agent-box login <site> --ask "<one action>" [--as <label>] [--wait <seconds>]
        agent-box login <site> --human "<what to do>" [--as <label>] [--wait <seconds>]
        agent-box login <site> --cancel`;
 
 // Ask for something and wait for the answer. Returns the request once it isn't pending.
 async function ask(o, kind) {
   const { status, data } = await agentCall('POST', '/agent/requests', { kind, site: o.site, agent: o.as,
-    ...(kind === 'handoff' ? { note: o.note, viewerUrl: env.BOX_BROKER_VIEWER_URL || null } : {}) });
+    note: o.note, viewerUrl: kind === 'approval' ? null : env.BOX_BROKER_VIEWER_URL || null });
   if (status >= 400) {
-    if (data.error === 'no_device') stop(8, NO_PHONE);
+    if (data.error === 'no_device') stop(8, NO_DEVICE);
+    if (data.error === 'already_used') stop(7, data.detail);
     if (data.error === 'no_page') stop(5, `no page in the box is on ${o.site}. Open the sign-in page first, then run this again.`);
     if (data.error === 'box_unreachable') stop(5, `the box's browser doesn't answer. Run agent-box up, open the sign-in page, then run this again.`);
     stop(data.error === 'invalid' ? 2 : 1, data.detail || `the broker answered ${status}`);
   }
   let r = data.request;
   if (OPEN.includes(r.status)) holdBox(Math.max(r.expiresAt, Date.now()));
-  if (status === 201) warn(`asked the user on their phone; waiting up to ${o.wait} s for the answer.`);
+  if (status === 201) warn(`sent a request to the sign-in app. Waiting up to ${o.wait} s for the answer.`);
   if (r.status === 'pending' && o.wait > 0) {
     const got = await agentCall('GET', `/agent/requests/${r.id}?wait=${o.wait}`);
-    if (got.status === 200) r = got.data.request;
+    if (got.status !== 200) stop(7, got.data.detail || 'the request is no longer available');
+    r = got.data.request;
   }
   return r;
 }
 
 // Every way a request can end, as the agent hears it. Returns only for ready and done.
 function ended(o, r) {
-  const what = { credentials: 'sign-in', code: 'code', handoff: 'step' }[r.kind];
+  const what = { credentials: 'sign-in', code: 'code', handoff: 'step', approval: 'action' }[r.kind];
   if (r.status === 'pending') {
     stop(75, `the user hasn't answered yet; the request stays open ${minutes(r.expiresAt - Date.now())} more. Run the same command again to keep waiting.`);
   }
@@ -838,6 +864,7 @@ function ended(o, r) {
   }
   if (r.status === 'expired') stop(7, `nobody answered, so the ${what} request for ${o.site} expired. Run the same command to ask again, or sign in another way.`);
   if (r.status === 'cancelled') stop(7, `the ${what} request for ${o.site} was cancelled.`);
+  if (r.status === 'handled') stop(9, `the user finished in the viewer. Check the page on ${o.site} before continuing. Nothing was sent to type.`);
   if (r.status === 'unused') stop(7, `the ${what} for ${o.site} wasn't used in time and was dropped. Run the same command to ask again.`);
 }
 
@@ -874,6 +901,10 @@ async function login(argv) {
   const kind = o.mode;
   const r = await ask(o, kind);
   ended(o, r);
+  if (kind === 'approval') {
+    if (r.status !== 'approved') stop(7, 'no permission was granted');
+    stop(0, `the user allowed the requested action on ${o.site} once. Check the page before proceeding.`);
+  }
   if (kind === 'code') return type(o, 'code');
   if (kind === 'handoff') stop(0, `the user tapped Done for ${o.site}. Carry on.`);
   say(`the user sent the login for ${o.site}; it's held until used, for ${minutes(HOLD_MS)} at most.`);
@@ -884,8 +915,9 @@ async function login(argv) {
 
 function pairingSteps(published) {
   return [
-    'No phone is paired yet. To pair one:',
-    ...(published ? [] : [`  - Publish the app to your own devices (once): ${serveCommand()}`]),
+    'No device is paired yet. Use a separate pairing code for each device.',
+    `  - On this computer, open ${localUrl} in your browser.`,
+    ...(published ? [] : [`  - For a phone, first run ${serveCommand()}`]),
     `  - On your iPhone, open ${phoneUrl()} in Safari, tap Share, then Add to Home Screen, and open Agent Box from the Home Screen.`,
     '  - Run agent-box broker pair, and type the code it prints into the app.',
     "  - In the app's settings, turn on notifications.",
@@ -897,17 +929,18 @@ async function status() {
   const s = await running();
   const published = !!env.BOX_BROKER_APP_URL;
   if (!s) {
-    const n = pairedPhones();
-    console.log(`agent-box broker: off${n ? ` (${n} phone${n === 1 ? '' : 's'} paired; agent-box login starts it when an agent asks)` : ''}. Start it with: agent-box broker on`);
+    const n = pairedDevices();
+    console.log(`agent-box broker: off${n ? ` (${n} device${n === 1 ? '' : 's'} paired; agent-box login starts it when an agent asks)` : ''}. Start it with: agent-box broker on`);
     return;
   }
   console.log(`agent-box broker: on, version ${s.version}`);
-  console.log(`  phone app: ${appUrl()}${published ? ' (Tailscale)' : ' (this machine only)'}`);
+  console.log(`  this computer: ${localUrl}`);
+  if (published) console.log(`  Tailscale: ${appUrl()}`);
   if (!s.devices.length) { for (const line of pairingSteps(published)) console.log(`  ${line}`); return; }
   if (!published) console.log(`  To reach it from your phone, run once: ${serveCommand()}`);
   for (const d of s.devices) {
     const seen = d.lastSeenAt ? `, last seen ${minutes(Date.now() - d.lastSeenAt)} ago` : '';
-    console.log(`  phone: ${d.name} (${d.id}), notifications ${d.push ? 'on' : 'off'}${seen}`);
+    console.log(`  device: ${d.name} (${d.id}), notifications ${d.push ? 'on' : 'off'}${seen}`);
   }
   if (s.pending) console.log(`  ${s.pending} request${s.pending === 1 ? '' : 's'} waiting for an answer`);
 }
@@ -916,9 +949,10 @@ async function pair() {
   checkSocketPath();
   if (!await running()) stop(8, 'the broker is off. Start it with: agent-box broker on');
   const { data } = await agentCall('POST', '/agent/pair');
-  console.log(`Pairing code: ${data.code.slice(0, 4)} ${data.code.slice(4)} (for one phone, valid ${minutes(data.expiresAt - Date.now())})`);
-  console.log(`On the phone, open the Agent Box app (${phoneUrl()}) and type the code.`);
-  if (!env.BOX_BROKER_APP_URL) console.log(`The app isn't published to your devices yet. Run once: ${serveCommand()}`);
+  console.log(`Pairing code: ${data.code.slice(0, 4)} ${data.code.slice(4)} (for one device, valid ${minutes(data.expiresAt - Date.now())})`);
+  console.log(`On this computer, open ${localUrl} and type the code.`);
+  console.log(`Or on a phone, open the Agent Box app (${phoneUrl()}) and type the code.`);
+  if (!env.BOX_BROKER_APP_URL) console.log(`For phone access only, run once: ${serveCommand()}`);
 }
 
 async function unpair(argv) {
@@ -931,20 +965,20 @@ async function unpair(argv) {
   else {
     let data = null;
     try { data = readState(); } catch { stop(1, `can't read ${STATE}`); }
-    if (!data?.devices?.length) stop(0, 'no phone is paired.');
+    if (!data?.devices?.length) stop(0, 'no device is paired.');
     const before = data.devices.length;
     data.devices = all ? [] : data.devices.filter(d => d.id !== id);
     removed = before - data.devices.length;
     if (removed) { prepareDir(); writeState(data); }
   }
-  stop(0, removed ? `unpaired ${removed} phone${removed === 1 ? '' : 's'}.` : 'no such phone; see agent-box broker status.');
+  stop(0, removed ? `unpaired ${removed} device${removed === 1 ? '' : 's'}.` : 'no such device; see agent-box broker status.');
 }
 
 async function pushTest() {
   checkSocketPath();
   if (!await running()) stop(8, 'the broker is off. Start it with: agent-box broker on');
   const { data } = await agentCall('POST', '/agent/push-test');
-  if (!data.sent && !data.failed) stop(1, "no phone has notifications on. Turn them on in the app's settings.");
+  if (!data.sent && !data.failed) stop(1, "no device has notifications on. Turn them on in the app's settings.");
   stop(data.failed ? 1 : 0, `sent ${data.sent} test notification${data.sent === 1 ? '' : 's'}${data.failed ? `; ${data.failed} failed (see the broker's log)` : ''}.`);
 }
 
@@ -962,16 +996,16 @@ async function stopService() {
 async function doctor() {
   const s = Buffer.byteLength(SOCK) > 103 ? null : await running();
   if (!s) {
-    const n = pairedPhones();
-    console.log(n ? `login broker is off; agent-box login starts it (${n} phone${n === 1 ? '' : 's'} paired)`
-      : 'login broker is off (optional: sign-ins from your phone; see the README)');
+    const n = pairedDevices();
+    console.log(n ? `login broker is off; agent-box login starts it (${n} device${n === 1 ? '' : 's'} paired)`
+      : 'login broker is off (optional: sign-ins from a computer or phone; see the README)');
     return;
   }
   const push = s.devices.filter(d => d.push).length;
-  console.log(s.devices.length ? `login broker is on, ${s.devices.length} phone${s.devices.length === 1 ? '' : 's'} paired, ${push} with notifications`
-    : 'login broker is on, no phone paired yet (agent-box broker pair)');
-  if (env.BOX_BROKER_APP_URL) console.log(`login broker's phone app published at ${env.BOX_BROKER_APP_URL}`);
-  else console.log(`login broker's phone app isn't published; to reach it from your phone: ${serveCommand()}`);
+  console.log(s.devices.length ? `login broker is on, ${s.devices.length} device${s.devices.length === 1 ? '' : 's'} paired, ${push} with notifications`
+    : 'login broker is on, no device paired yet (agent-box broker pair)');
+  if (env.BOX_BROKER_APP_URL) console.log(`login broker's app published at ${env.BOX_BROKER_APP_URL}`);
+  else console.log(`login broker's app isn't published; to reach it from your phone: ${serveCommand()}`);
 }
 
 const [command, ...rest] = process.argv.slice(2);
@@ -990,7 +1024,7 @@ switch (command) {
     stop(0, 'the broker runs in the background until this machine restarts; run agent-box broker on again after a restart.');
   }
   case 'ping': checkSocketPath(); process.exit(await running() ? 0 : 1); break;
-  case 'url': { checkSocketPath(); if (!await running()) process.exit(1); console.log(`sign-in app: ${appUrl()}`); break; }
+  case 'url': { checkSocketPath(); if (!await running()) process.exit(1); console.log(`sign-in app on this computer: ${localUrl}`); if (env.BOX_BROKER_APP_URL) console.log(`sign-in app on Tailscale: ${appUrl()}`); break; }
   case 'doctor': await doctor(); break;
   default:
     console.error('usage: box-broker run | login <site> [...] | status | pair | unpair <id>|--all | test | start | stop');

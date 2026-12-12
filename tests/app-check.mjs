@@ -1,6 +1,6 @@
-// Phone app checks against a disposable stand-in, using only Node and a fresh Chrome.
+// Desktop and phone app checks against a disposable stand-in, using only Node and a fresh Chrome.
 // Run: node tests/app-check.mjs (Node 22+). CHROME_BIN can select the browser.
-// APP_CHECK_SHOTS=1 also saves the four captures in docs/app/.
+// APP_CHECK_SHOTS=1 also saves the captures in docs/app/.
 // The last part serves the app from the real broker (box-broker.mjs), with stand-ins for the
 // box and the typing command, to check that the two agree on the contract.
 import assert from 'node:assert/strict';
@@ -79,9 +79,14 @@ try {
   const click = selector => evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
   const fill = (selector, value) => evaluate(`(()=>{const n=document.querySelector(${JSON.stringify(selector)});n.value=${JSON.stringify(value)};n.dispatchEvent(new Event('input',{bubbles:true}));})()`);
   const typeInto = async (selector, value) => { await evaluate(`document.querySelector(${JSON.stringify(selector)}).focus()`); await cdp('Input.insertText', { text: value }); };
+  const enter = async () => {
+    for (const type of ['keyDown', 'keyUp']) await cdp('Input.dispatchKeyEvent',
+      { type, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, ...(type === 'keyDown' ? { text: '\r' } : {}) });
+  };
   const control = async (name, body = {}) => (await fetch(origin + '/_test/' + name, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })).json();
   const dimensions = async (width = 390, scheme = 'light') => {
-    await cdp('Emulation.setDeviceMetricsOverride', { width, height: 844, deviceScaleFactor: 3, mobile: true });
+    const mobile = width < 820;
+    await cdp('Emulation.setDeviceMetricsOverride', { width, height: mobile ? 844 : 800, deviceScaleFactor: mobile ? 3 : 1, mobile });
     await cdp('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: scheme }, { name: 'prefers-reduced-motion', value: 'reduce' }] });
   };
   const capture = async (name, selector) => {
@@ -90,7 +95,7 @@ try {
     if (process.env.APP_CHECK_SHOTS) await writeFile(join(root, 'docs/app', name), Buffer.from(data, 'base64'));
   };
   await mkdir(join(root, 'docs/app'), { recursive: true });
-  await dimensions(); await cdp('Page.navigate', { url: origin }); await has('Pair your phone');
+  await dimensions(); await cdp('Page.navigate', { url: origin }); await has('Pair this device');
   const headers = await fetch(origin); assert.equal(headers.headers.get('cache-control'), 'no-cache');
   assert.equal(headers.headers.get('content-security-policy'), "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
   await capture('pair-light.png');
@@ -112,6 +117,12 @@ try {
   assert.deepEqual(await evaluate(`(()=>{const n=document.querySelector('#${code}-code');return [n.autocomplete,n.inputMode];})()`), ['one-time-code', 'numeric']);
   await click(`#${code} .reveal`); assert.equal(await evaluate(`document.querySelector('#${code}-code').inputMode`), 'text');
   assert.equal(await evaluate(`document.querySelector('#${handoff} .live').target`), '_blank');
+  assert.equal(await evaluate(`document.querySelector('#${credentials} .live').href`), 'http://127.0.0.1:6680/');
+  assert.equal(await evaluate(`liveView('https://mac.example.ts.net:8443/', 'mac.example.ts.net')`), 'https://mac.example.ts.net:8443/');
+  for (const url of [null, 'http://127.0.0.1:6080/', 'https://other.example:8443/', 'https://mac.example.ts.net:8443/something']) {
+    assert.equal(await evaluate(`liveView(${JSON.stringify(url)}, 'mac.example.ts.net')`), null);
+  }
+  assert.equal(await evaluate('document.title'), '(3) Agent Box');
   for (const id of ids) assert.ok(await evaluate(`document.querySelector('#${id} .expiry').textContent.startsWith('Expires in')`));
   assert.ok(await evaluate(`document.querySelector('#${credentials} .primary').disabled`));
   await capture('requests-light.png');
@@ -122,7 +133,7 @@ try {
   const extra = (await control('add', { kind: 'code' })).request;
   await until(() => evaluate(`!!document.getElementById('${extra.id}')`), 'a card arriving while another is being filled');
   assert.deepEqual(await typed(), values.slice(0, 2));
-  await evaluate(`location.hash='#/settings'`); await has('Unpair this phone');
+  await evaluate(`location.hash='#/settings'`); await has('Unpair this device');
   await evaluate(`location.hash='#/'`); await has('Recent');
   assert.deepEqual(await typed(), values.slice(0, 2));
   await click(`#${extra.id} .deny`); await until(async () => !(await evaluate(`!!document.getElementById('${extra.id}')`)), 'the extra card leaves');
@@ -152,7 +163,7 @@ try {
   await control('expire', { id: expiring.id });
   await until(() => evaluate(`!document.getElementById('${expiring.id}')`), 'expired card leaves');
   checks.push('Long-poll adds a card without reloading; Deny posts an empty body; empty and expired states');
-  for (const [status, expected] of [[409, 'already answered or withdrawn'], [404, 'This request is gone'], ['network', 'Your computer can’t be reached']]) {
+  for (const [status, expected] of [[409, 'already answered or withdrawn'], [404, 'This request is gone'], ['network', 'The sign-in service is offline']]) {
     const r = (await control('add', { kind: 'code' })).request;
     await until(() => evaluate(`!!document.getElementById('${r.id}')`), 'error card');
     await fill(`#${r.id}-code`, values[2]);
@@ -193,21 +204,25 @@ try {
   await evaluate('void start()');   // start() only ends with the loop
   await until(() => evaluate(`document.activeElement.id === '${early.id}'`), 'a card that arrives after its notification was tapped');
   checks.push('A notification link focuses its card once: in an open app, on a cold start, from the service worker, and when the card arrives late');
-  for (const width of [320, 390]) for (const scheme of ['light', 'dark']) {
+  for (const width of [320, 390, 820, 1280]) for (const scheme of ['light', 'dark']) {
     await dimensions(width, scheme);
     for (const route of ['#/', '#/settings']) {
-      await evaluate(`location.hash=${JSON.stringify(route)}`); await has(route.includes('settings') ? 'Unpair this phone' : 'Recent');
+      await evaluate(`location.hash=${JSON.stringify(route)}`); await has(route.includes('settings') ? 'Unpair this device' : 'Recent');
       assert.ok(await evaluate('document.documentElement.scrollWidth <= innerWidth'), `${width} ${scheme} ${route} overflow`);
+      if (route === '#/') {
+        assert.ok(await evaluate('[...document.querySelectorAll(".deny")].every(button => button.offsetHeight <= 52 && button.scrollWidth <= button.clientWidth)'), 'Deny fits one line');
+        assert.equal(await evaluate('document.querySelector("aside").getBoundingClientRect().left >= document.querySelector("#cards").getBoundingClientRect().right'), width >= 820);
+      }
       assert.deepEqual(await evaluate('window.__csp'), []);
     }
   }
   await dimensions(390, 'dark'); await capture('settings-dark.png');
-  await control('401'); await has('Pair your phone'); assert.equal(await evaluate('localStorage.getItem("agentbox.token")'), null);
-  for (const width of [320, 390]) for (const scheme of ['light', 'dark']) {
+  await control('401'); await has('Pair this device'); assert.equal(await evaluate('localStorage.getItem("agentbox.token")'), null);
+  for (const width of [320, 390, 820, 1280]) for (const scheme of ['light', 'dark']) {
     await dimensions(width, scheme); assert.ok(await evaluate('document.documentElement.scrollWidth <= innerWidth'));
   }
   assert.deepEqual(await evaluate('window.__csp'), []); assert.deepEqual(errors, []); assert.deepEqual(violations, []);
-  checks.push('401 forgets the token; every view fits 320/390 in light/dark; no JS or CSP errors');
+  checks.push('401 forgets the token. All views fit 320, 390, 820 and 1280 in light and dark with no JS or CSP errors');
   // The same app, served by the real broker: pair, answer a request, and have it typed.
   {
     const dir = await mkdtemp('/tmp/abx.');   // short, because the broker's socket path has a length limit
@@ -231,7 +246,7 @@ process.stdin.on('end', () => {
       const sock = join(dir, 'b', 'agent.sock');
       children.push(spawn(process.execPath, [join(root, 'box-broker.mjs'), 'run'], { stdio: 'ignore', env: { ...process.env,
         BOX_BROKER_DIR: join(dir, 'b'), BOX_BROKER_PORT: String(port), BOX_CDP_PORT: String(box.address().port),
-        BOX_BROKER_TYPE_CMD: standin, BOX_BROKER_APP_DIR: '', BOX_BROKER_APP_URL: '', AGENT_BOX_AS: '' } }));
+        BOX_VIEW_PORT: '6680', BOX_BROKER_TYPE_CMD: standin, BOX_BROKER_APP_DIR: '', BOX_BROKER_APP_URL: '', AGENT_BOX_AS: '' } }));
       const agent = (method, path, body) => new Promise((resolve, reject) => {
         const data = body === undefined ? null : Buffer.from(JSON.stringify(body));
         const req = request({ socketPath: sock, method, path, headers: data ? { 'content-type': 'application/json' } : {} }, res => {
@@ -242,16 +257,40 @@ process.stdin.on('end', () => {
       });
       await until(async () => { try { return (await agent('GET', '/agent/status')).status === 200; } catch { return false; } }, 'the broker to start');
       const { code } = (await agent('POST', '/agent/pair')).data;
-      await dimensions(); await cdp('Page.navigate', { url: `http://127.0.0.1:${port}/` }); await has('Pair your phone');
+      await dimensions(1280); await cdp('Page.navigate', { url: `http://127.0.0.1:${port}/` }); await has('Pair this device');
+      assert.notEqual(await evaluate('document.querySelector("#device-name").value'), 'iPhone');
+      assert.equal(await evaluate('document.activeElement.id'), 'pair-code');
       await typeInto('#pair-code', `${code.slice(0, 4)} ${code.slice(4)}`); await click('button[type=submit]'); await has('Nothing waiting');
-      const made = await agent('POST', '/agent/requests', { kind: 'credentials', site: 'example.com', agent: 'app-check' });
+      const approval = { kind: 'approval', site: 'example.com', agent: 'Alex', note: 'Create a free account with my work email' };
+      const approvalId = (await agent('POST', '/agent/requests', approval)).data.request.id;
+      await has('Allow once');
+      assert.ok((await text()).includes(approval.note));
+      assert.equal(await evaluate('document.querySelectorAll("article input, article a").length'), 0);
+      await evaluate(`location.hash='#/r/${approvalId}'`);
+      await until(() => evaluate(`document.activeElement.id === '${approvalId}'`), 'approval focuses the card, never Allow');
+      await dimensions(390); await capture('permission.png'); await dimensions(1280);
+      await enter();
+      assert.equal((await agent('GET', '/agent/requests/' + approvalId)).data.request.status, 'pending');
+      await click('#' + approvalId + ' .primary'); await has('Allowed once.');
+      assert.equal((await agent('GET', '/agent/requests/' + approvalId)).data.request.status, 'approved');
+      await has('Nothing waiting');
+      const deniedId = (await agent('POST', '/agent/requests', approval)).data.request.id;
+      await has('Allow once'); await click('#' + deniedId + ' .deny'); await has('Denied.');
+      assert.equal((await agent('GET', '/agent/requests/' + deniedId)).data.request.status, 'denied');
+      await has('Nothing waiting');
+      checks.push('Desktop permission offers Allow once and Deny. A notification never focuses Allow. Enter alone grants nothing');
+      const made = await agent('POST', '/agent/requests', { kind: 'credentials', site: 'example.com', agent: 'Alex' });
       assert.equal(made.status, 201);
       const { id } = made.data.request;
       await until(() => evaluate(`!!document.getElementById('${id}')`), 'the card from the real broker');
       const shown = await text();
       assert.ok(shown.includes('Sign in to Example') && shown.includes('https://example.com/login') && !shown.includes('next=1'));
-      await fill(`#${id}-username`, user); await fill(`#${id}-password`, pass);
-      await click(`#${id} button[type=submit]`); await has('Sent.');
+      await capture('requests-desktop.png');
+      await evaluate(`location.hash='#/r/${id}'`);
+      await until(() => evaluate(`document.activeElement.id === '${id}-username'`), 'desktop notification focuses username');
+      await cdp('Input.insertText', { text: user }); await enter();
+      assert.equal(await evaluate('document.activeElement.id'), id + '-password');
+      await cdp('Input.insertText', { text: pass }); await enter(); await has('Sent.');
       assert.equal((await agent('GET', `/agent/requests/${id}?wait=5`)).data.request.status, 'ready');
       for (const field of ['username', 'password']) assert.equal((await agent('POST', '/agent/type', { site: 'example.com', field })).data.exit, 0);
       const typed = (await readFile(typedLog, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
@@ -259,6 +298,26 @@ process.stdin.on('end', () => {
       assert.ok(typed[1].args.includes('--clear-after'));
       await has(' · used · ');
       assert.equal((await agent('POST', '/agent/type', { site: 'example.com', field: 'password' })).status, 404);
+      await has('Nothing waiting');
+      for (const kind of ['code', 'credentials']) {
+        await dimensions(kind === 'code' ? 390 : 1280);
+        const manual = (await agent('POST', '/agent/requests', { kind, site: 'example.com' })).data.request;
+        const selector = '#' + manual.id;
+        await has('Open live view');
+        await fill(selector + (kind === 'code' ? '-code' : '-password'), pass);
+        // Suppress navigation to a real box. Clicking the link alone cannot complete a request.
+        await evaluate(`document.querySelector('${selector} .live').addEventListener('click', e => e.preventDefault())`);
+        await click(selector + ' .live'); await has('I finished in live view');
+        assert.equal((await agent('GET', '/agent/requests/' + manual.id)).data.request.status, 'pending');
+        await click(selector + ' .manual .quiet'); await has('Send');
+        await click(selector + ' .live'); await click(selector + ' .manual .primary');
+        await has('Done. The agent can continue.');
+        assert.equal((await agent('GET', '/agent/requests/' + manual.id)).data.request.status, 'handled');
+        assert.equal(await evaluate(`document.querySelectorAll('${selector} input').length`), 0);
+        await has('Nothing waiting');
+      }
+      assert.equal((await readFile(typedLog, 'utf8')).trim().split('\n').length, 2);
+      checks.push('Opening live view leaves the request pending. Back restores the form. Manual completion clears the fields without typing');
       assert.deepEqual(await evaluate('window.__csp'), []); assert.deepEqual(errors, []); assert.deepEqual(violations, []);
       box.close();
       checks.push('With the real broker: the app pairs, shows the page the broker saw, and its answer is typed once');
@@ -287,7 +346,7 @@ process.stdin.on('end', () => {
   assert.deepEqual(navigation, [notification.navigate]);
   checks.push('Service worker: takes over at once, always shows a notification, focuses an open app and tells it the card, or opens it');
   for (const check of checks) console.log('PASS ' + check);
-  if (process.env.APP_CHECK_SHOTS) console.log('PASS four captures saved in docs/app/ (390 × 844, scale 3)');
+  if (process.env.APP_CHECK_SHOTS) console.log('PASS phone and desktop captures saved in docs/app/');
   console.log('app-check: all checks passed');
 } finally {
   ws?.close();

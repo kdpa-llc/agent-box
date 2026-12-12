@@ -155,6 +155,14 @@ code=$("$BOX" broker pair | sed -n 's/^Pairing code: \([A-Z0-9]*\) \([A-Z0-9]*\)
 token=$(curl -sf -H 'Content-Type: application/json' -d "{\"code\": \"$code\", \"name\": \"Smoke phone\"}" "$api/api/pair" |
   python3 -c 'import json, sys; print(json.load(sys.stdin)["token"])')
 phone() { curl -sf -H "Authorization: Bearer $token" -H 'Content-Type: application/json' "$@"; }
+step "permission alone needs no login, and the app receives the local viewer port"
+approval=(login example.com --ask "Create a free account" --as "Smoke test" --wait 0)
+rc=0; "$BOX" "${approval[@]}" >"$WORK/ask.out" 2>&1 || rc=$?
+[ "$rc" = 75 ] || fail "expected to wait for permission, got exit $rc"
+id=$(phone "$api/api/state" | python3 -c 'import json, sys; s = json.load(sys.stdin); assert s["localViewerPort"] == int(sys.argv[1]); r, = s["requests"]; assert r["kind"] == "approval" and r["note"] == "Create a free account"; print(r["id"])' "$BOX_VIEW_PORT")
+phone -d '{"allow":true}' "$api/api/requests/$id/answer" >/dev/null
+"$BOX" "${approval[@]}" | grep 'allowed.*once' >/dev/null || fail "approval did not reach the CLI"
+step "a paired device answers a login request"
 result "() => { const f = document.querySelector('[type=password]'); document.querySelector('input').value = ''; f.value = ''; f.form.onsubmit = () => false; return 'reset' }" >/dev/null
 "$BOX" login example.com --as "Smoke test" --wait 60 >"$WORK/login.out" 2>&1 &
 login_pid=$!

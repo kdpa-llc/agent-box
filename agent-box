@@ -398,7 +398,7 @@ case "${1:-help}" in
     if node_ok; then broker_js stop >/dev/null 2>&1 || true; fi
     if [ "$all" = 1 ] && [ -d "$BROKER_DIR" ]; then
       rm -rf "${BROKER_DIR:?}"
-      echo "agent-box: deleted the login broker's paired phones and history"
+      echo "agent-box: deleted the login broker's paired devices and history"
     fi
     if [ "$all" = 1 ]; then
       if running; then "$0" down >/dev/null; fi
@@ -611,16 +611,16 @@ case "${1:-help}" in
       *) in_box -u agent "$NAME" box-tidy run --older-than "${2:-60}" ;;
     esac ;;
   login)
-    # Ask the user's phone for a sign-in, a code or a step, and type what comes back into
+    # Ask the user's paired devices for permission, a sign-in or help. Type values into
     # the box without the agent seeing it. See docs/broker.md and box-broker.mjs.
     shift
     node_ok || { echo "agent-box: login needs Node 20 or newer; sign in another way (see the agent-box skill)" >&2; exit 8; }
-    cancel=0; human=0
-    for a in "$@"; do case "$a" in --cancel) cancel=1 ;; --human) human=1 ;; esac; done
+    cancel=0; needs_viewer=1
+    for a in "$@"; do case "$a" in --cancel) cancel=1 ;; --ask|--username|--password) needs_viewer=0 ;; esac; done
     if [ "$cancel" = 0 ] && ! running; then
       echo "agent-box: the box isn't running. Run agent-box up, open the sign-in page, then run this again" >&2; exit 5
     fi
-    viewer=""; if [ "$human" = 1 ]; then viewer=$(view_tailnet || true); fi
+    viewer=""; if [ "$cancel" = 0 ] && [ "$needs_viewer" = 1 ]; then viewer=$(view_tailnet || true); fi
     BOX_BROKER_VIEWER_URL="$viewer" broker_js login "$@" ;;
   type-stdin)
     # For the login broker: type stdin into the field an agent focused, as
@@ -639,7 +639,7 @@ case "${1:-help}" in
     in_box -i -u agent "$NAME" env DISPLAY=:1 box-type ${args[@]+"${args[@]}"} || rc=$?
     exit "$rc" ;;
   broker)
-    # The login broker: agents ask for a sign-in, the user answers in the phone app.
+    # The login broker: agents ask for a sign-in, the user answers on any paired device.
     node_ok || { echo "agent-box: the login broker needs Node 20 or newer" >&2; exit 1; }
     case "${2:-status}" in
       on)
@@ -653,7 +653,7 @@ case "${1:-help}" in
           # Paths go in XML-escaped, and with sed's own specials escaped, so one with & or < stays itself.
           pv() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/[\\&|]/\\&/g'; }
           sed -e "s|__LABEL__|$BROKER|" -e "s|__NODE__|$(pv "$node")|" -e "s|__HERE__|$(pv "$HERE")|" -e "s|__PATH__|$(pv "$path")|" \
-              -e "s|__DIR__|$(pv "$BROKER_DIR")|" -e "s|__PORT__|$BROKER_PORT|" -e "s|__CDP_PORT__|$CDP_PORT|" \
+              -e "s|__DIR__|$(pv "$BROKER_DIR")|" -e "s|__PORT__|$BROKER_PORT|" -e "s|__CDP_PORT__|$CDP_PORT|" -e "s|__VIEW_PORT__|$VIEW_PORT|" \
               -e "s|__LOG__|$(pv "$HOME/Library/Logs/agent-box-broker.log")|g" "$HERE/agent-box-broker.plist" > "$BROKER_PLIST"
           launchctl bootstrap "gui/$(id -u)" "$BROKER_PLIST"
           for _ in $(seq 50); do broker_js ping && break; sleep 0.1; done
@@ -665,7 +665,7 @@ case "${1:-help}" in
       off)
         broker_remove
         broker_js stop >/dev/null 2>&1 || true
-        echo "agent-box: broker off. While a phone is paired, an agent's agent-box login starts it again; agent-box broker unpair --all stops that" ;;
+        echo "agent-box: broker off. While a device is paired, an agent's agent-box login starts it again; agent-box broker unpair --all stops that" ;;
       run)
         shift 2
         BOX_BROKER_DIR="$BROKER_DIR" BOX_BROKER_PORT="$BROKER_PORT" BOX_CDP_PORT="$CDP_PORT" exec node "$HERE/box-broker.mjs" run "$@" ;;
@@ -791,7 +791,7 @@ agent-box off      stop the box, and the container service or VM if nothing else
 agent-box door on|off   (macOS) always-on helper so the viewer address starts the box itself
 agent-box broker on|off|status|pair|unpair <id>|--all|test
                    the login broker: agents ask for a sign-in and you answer from
-                   your phone (see the README)
+                   your computer or phone (see the README)
 agent-box setup [--runtime container|docker|podman] [--skills-dir DIR]... [--no-skills]
                    install tools, image and agent skill (re-run after updates)
 agent-box uninstall [--all]   undo setup; --all also deletes logins and passwords
@@ -807,15 +807,16 @@ agent-box type-secret <name> [--username | --totp] [--no-enter] [--page <text>]
                  site only. For passwords it presses Enter, then clears password
                  fields on that page.
 
-Sign-ins from the user's phone (needs agent-box broker on and a paired phone):
+Sign-ins and approvals (needs agent-box broker on and a paired device):
 agent-box login <site> [--as <label>]   ask for a username and password, and wait
 agent-box login <site> --username       click the field first; types the username sent
 agent-box login <site> --password [--no-enter]   types the password, then it's gone
 agent-box login <site> --code           ask for a code and type it into the focused field
+agent-box login <site> --ask "<one action>"     ask for permission once, without a login
 agent-box login <site> --human "<what to do>"    ask the user to do a step in the viewer
 agent-box login <site> --cancel         withdraw the request
-                 Exit 75: still waiting, run it again. 6: denied. 8: no phone; sign in
-                 another way.
+                 Exit 75: still waiting, run it again. 6: denied. 8: no paired device.
+                 Exit 9: user finished in the viewer. Check the page before continuing.
 
 Agents: read the agent-box skill. In short: `agent-box up`, then
 `playwright-cli -s=<your-session> attach --cdp=<the browser control address it printed>`,

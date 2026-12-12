@@ -101,7 +101,7 @@ const PORT = await freePort();
 const ORIGIN = `http://127.0.0.1:${PORT}`;
 const ENV = { ...process.env, BOX_BROKER_DIR: DIR, BOX_BROKER_PORT: String(PORT), BOX_CDP_PORT: String(cdp.address().port),
   BOX_BROKER_TYPE_CMD: STANDIN, BOX_BROKER_BOX_CMD: STANDIN, BOX_BROKER_APP_DIR: APP, BOX_BROKER_PUSH_HOSTS: '127.0.0.1',
-  BOX_BROKER_APP_URL: '', AGENT_BOX_AS: '' };
+  BOX_VIEW_PORT: '6680', BOX_BROKER_APP_URL: '', BOX_BROKER_VIEWER_URL: '', AGENT_BOX_AS: '' };
 
 // --- talking to the broker ------------------------------------------------------
 
@@ -308,7 +308,10 @@ try {
 
   p = await phone('GET', '/api/state', { token: PHONE });
   assert.equal(p.status, 200);
-  assert.deepEqual(Object.keys(p.data).sort(), ['device', 'history', 'push', 'requests', 'rev', 'version']);
+  assert.deepEqual(Object.keys(p.data).sort(), ['device', 'history', 'localViewerPort', 'push', 'requests', 'rev', 'version']);
+  assert.equal(p.data.localViewerPort, 6680);
+  r = await client(['status'], { BOX_BROKER_APP_URL: 'https://mac.example.ts.net:8444/' });
+  assert.ok(r.out.includes(ORIGIN) && r.out.includes('https://mac.example.ts.net:8444/'));
   assert.deepEqual(p.data.device, { id: PHONE_ID, name: 'iPhone' });
   assert.equal(p.data.push.subscribed, false);
   const PUBLIC_KEY = p.data.push.publicKey;
@@ -623,7 +626,70 @@ try {
   assert.match(r.out, /cancelled 1 request/);
   checks.push('login exit codes: 0 ready or typed, 2 usage, 3 kept for a retry, 5 no page, 6 denied, 7 nothing held, 75 still waiting');
 
+  // Only the same action, agent and host may retrieve an approval, and only once.
+  const note = 'Create a free account';
+  const askAction = ['login', 'github.com', '--ask', note, '--as', 'A', '--wait', '0'];
+  const handled = (id, body = {}) => phone('POST', `/api/requests/${id}/handled`, { token: PHONE, body });
+  const beforeTyping = typings().length;
+  assert.equal((await client(['login', 'github.com', '--ask', '  '])).code, 2);
+  assert.equal((await client([...askAction, '--code'])).code, 2);
+  assert.equal((await ask('approval', 'github.com')).status, 422);
+  assert.equal((await ask('approval', 'sub.github.com', { note })).data.error, 'no_page');
+  count = pushes.length;
+  assert.equal((await client(askAction)).code, 75);
+  req = (await agent('GET', '/agent/requests')).data.requests[0];
+  assert.deepEqual([req.kind, req.note, req.agent, req.viewerUrl], ['approval', note, 'A', null]);
+  assert.deepEqual(decrypt((await nextPush(count + 1)).body, keys).notification,
+    { title: 'Permission requested', body: 'Review the request for github.com', tag: req.id, navigate: ORIGIN + '/#/r/' + req.id });
+  assert.equal((await ask('approval', 'github.com', { note, agent: 'A' })).data.request.id, req.id);
+  for (const body of [{}, { allow: 'true' }, { allow: false }, { allow: true, code: CODE }]) {
+    assert.equal((await answer(PHONE, req.id, body)).status, 422);
+  }
+  assert.equal((await handled(req.id)).status, 422);
+  assert.equal((await answer(PHONE, req.id, { allow: true })).status, 200);
+  assert.equal((await answer(SPARE, req.id, { allow: true })).status, 409);
+  for (const extra of [{ note, agent: 'B' }, { note: 'Do something else', agent: 'A' }]) {
+    const other = await ask('approval', 'github.com', extra);
+    assert.equal(other.status, 201);
+    await agent('POST', '/agent/requests/' + other.data.request.id + '/cancel');
+  }
+  r = await client(askAction);
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /allowed.*once/);
+  assert.equal((await getRequest(req.id)).status, 409);
+  assert.ok(!readFileSync(join(DIR, 'state.json'), 'utf8').includes(note));
+  assert.equal((await client(askAction)).code, 75);
+  id = (await agent('GET', '/agent/requests')).data.requests[0].id;
+  await phone('POST', `/api/requests/${id}/deny`, { token: SPARE, body: {} });
+  assert.equal((await client(askAction)).code, 6);
+  req = (await ask('approval', 'github.com', { note })).data.request;
+  const waiters = [getRequest(req.id, 5), getRequest(req.id, 5)];
+  await answer(PHONE, req.id, { allow: true });
+  const replies = await Promise.all(waiters);
+  assert.deepEqual(replies.map(response => response.status).sort(), [200, 409]);
+  assert.equal(replies.find(response => response.status === 200).data.request.status, 'approved');
+  checks.push('Explicit permission is scoped to an action, host and agent. Only one waiter receives it, with no action text on disk or in push');
+
+  const viewer = 'https://mac.example.ts.net:8443/';
+  for (const flag of [[], ['--code']]) {
+    const args = ['login', 'github.com', ...flag, '--wait', '0'];
+    assert.equal((await client(args, { BOX_BROKER_VIEWER_URL: viewer })).code, 75);
+    req = (await agent('GET', '/agent/requests')).data.requests[0];
+    assert.equal(req.viewerUrl, viewer);
+    assert.equal((await handled(req.id, { password: PASS })).status, 422);
+    assert.equal((await handled(req.id)).status, 200);
+    assert.equal((await answer(SPARE, req.id, { password: PASS, code: CODE })).status, 409);
+    r = await client(args);
+    assert.equal(r.code, 9, r.out);
+    assert.match(r.out, /finished in the viewer/);
+    assert.equal((await typeIt('github.com', flag.length ? 'code' : 'password')).status, 404);
+  }
+  assert.equal(typings().length, beforeTyping);
+  checks.push('Finishing a login or code in live view wakes the agent without sending or typing a value');
+  const revision = (await phone('GET', '/api/state', { token: SPARE })).data.rev;
+  const stillOpen = phone('GET', `/api/state?since=${revision}&wait=5`, { token: SPARE });
   p = await phone('POST', '/api/unpair', { token: SPARE, body: {} });
+  assert.equal((await stillOpen).status, 401);
   assert.equal(p.status, 200);
   assert.equal((await phone('GET', '/api/state', { token: SPARE })).status, 401);
   assert.deepEqual((await agent('POST', '/agent/unpair', { all: true })).data, { removed: 1 });
@@ -631,7 +697,7 @@ try {
   assert.deepEqual([a.status, a.data.error], [409, 'no_device']);
   r = await client(['login', 'github.com']);
   assert.equal(r.code, 8, r.out);
-  assert.match(r.out, /no phone is paired/);
+  assert.match(r.out, /no device is paired/);
   await stopBroker(broker);
   broker = null;
   assert.equal(existsSync(SOCK), false);

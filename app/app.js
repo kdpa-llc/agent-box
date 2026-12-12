@@ -1,5 +1,5 @@
 'use strict';
-// The Agent Box phone app. Its contract with the broker is docs/broker.md.
+// The Agent Box sign-in app. Its contract with the broker is docs/broker.md.
 const main = document.querySelector('#main');
 const nav = document.querySelector('nav');
 const connection = document.querySelector('#connection');
@@ -12,8 +12,14 @@ let requestsView = null;   // kept while paired, so a half-typed card survives a
 let cards = new Map();
 const completed = new Set();
 let registration;
-const kindNames = { credentials: 'Sign in', code: 'Code', handoff: 'Your turn' };
-const endings = { done: 'used', unused: 'not used', denied: 'denied', expired: 'expired', cancelled: 'withdrawn' };
+const kindNames = { credentials: 'Sign in', code: 'Code', handoff: 'Your turn', approval: 'Permission' };
+const endings = { done: 'used', unused: 'not used', denied: 'denied', expired: 'expired', cancelled: 'withdrawn',
+  approved: 'allowed once', handled: 'finished in live view' };
+const desktop = () => matchMedia('(min-width: 820px) and (pointer: fine)').matches;
+const isLocal = host => host === '127.0.0.1' || host === 'localhost';
+const local = isLocal(location.hostname);
+const unreachable = local ? 'The sign-in service is offline. Check agent-box broker status.' :
+  'Your computer can’t be reached. Is it on, and is Tailscale connected?';
 
 function el(tag, text, cls) {
   const node = document.createElement(tag);
@@ -59,7 +65,7 @@ function failure(error) {
   if (error.status === 404) return 'This request is gone. You can wait for a new one.';
   if (error.status === 422) return 'Check the fields and try again.';
   if (error.status) return 'That did not work. Try again.';
-  return 'Your computer can’t be reached. Is it on, and is Tailscale connected? Try Send again.';
+  return unreachable + ' Try again.';
 }
 
 // --- pairing ---------------------------------------------------------------------
@@ -71,13 +77,15 @@ function browserTab() {
   return appleTouch() && !navigator.standalone && !matchMedia('(display-mode: standalone)').matches;
 }
 function pair() {
-  main.replaceChildren(el('h1', 'Pair your phone'), el('p', 'Enter the code from your computer.', 'subtle'));
+  main.replaceChildren(el('h1', 'Pair this device'), el('p', 'Run agent-box broker pair on the computer running the box. Enter the code below.', 'subtle'));
   if (browserTab()) main.append(el('p', permissionText(), 'banner'));
   const form = el('form', undefined, 'panel');
   const code = input(form, 'pair-code', 'Pairing code', { required: '', autocomplete: 'off', autocapitalize: 'characters', autocorrect: 'off', spellcheck: 'false' });
   // The computer prints the code as "ABCD 2345". Take it typed or pasted that way.
   code.addEventListener('input', () => { code.value = code.value.replace(/[^a-z0-9]/gi, '').toUpperCase().slice(0, 8); });
-  const name = input(form, 'phone-name', 'Phone name', { maxlength: '40', required: '', autocomplete: 'off' }); name.value = 'iPhone';
+  const name = input(form, 'device-name', 'Device name', { maxlength: '40', required: '', autocomplete: 'off' });
+  name.value = appleTouch() ? (/iPhone/.test(navigator.userAgent) ? 'iPhone' : 'iPad') :
+    /Android/.test(navigator.userAgent) ? 'Android' : /Macintosh/.test(navigator.userAgent) ? 'Mac' : 'Computer';
   const msg = status('', 'message error');
   const send = button('Pair', 'primary'); send.type = 'submit'; form.append(msg, send);
   form.addEventListener('submit', async event => {
@@ -89,18 +97,20 @@ function pair() {
     } catch (error) {
       msg.textContent = error.code === 'bad_code' ? 'That code is wrong or expired. Check the code on your computer.' :
         error.code === 'too_many_tries' ? 'Too many tries. Make a new pairing code on your computer.' :
-        error.status ? 'That did not work. Try again.' : 'Your computer can’t be reached. Is it on, and is Tailscale connected?';
+        error.status ? 'That did not work. Try again.' : unreachable;
     } finally { send.disabled = false; }
   });
-  main.append(form, el('p', 'Your phone stays paired until you unpair it.', 'hint'));
+  main.append(form, el('p', 'Use a fresh code for each browser or device. Only pair a device you trust.', 'hint'));
+  if (desktop()) code.focus();
 }
 
 // --- notifications ---------------------------------------------------------------
 
 function pushAvailable() { return 'Notification' in window && 'PushManager' in window && 'serviceWorker' in navigator && !browserTab(); }
 function permissionText() {
-  if (browserTab()) return 'For notifications, add Agent Box to your Home Screen: tap Share, then Add to Home Screen. Open it there to pair.';
-  if ('Notification' in window && Notification.permission === 'denied') return 'Allow notifications in your iPhone’s Settings, Notifications, Agent Box.';
+  if (browserTab()) return 'For notifications, tap Share, then Add to Home Screen. Open Agent Box there to pair.';
+  if ('Notification' in window && Notification.permission === 'denied') return appleTouch() ?
+    'Allow notifications for Agent Box in Settings under Notifications.' : 'Allow notifications for this site in your browser settings.';
   if (!pushAvailable()) return 'Notifications aren’t available in this browser.';
   return 'Get a notification when an agent needs you.';
 }
@@ -132,8 +142,8 @@ async function notifications(enable, message) {
   } catch (error) {
     if (error.status === 401) return;
     message.textContent = error.status ? 'Your computer didn’t accept that. Try again.' :
-      error instanceof TypeError ? 'Your computer can’t be reached. Is it on, and is Tailscale connected?' :
-      `Notifications couldn’t be turned ${enable ? 'on' : 'off'} on this phone${error.name && error.name !== 'Error' ? ` (${error.name})` : ''}.`;
+      error instanceof TypeError ? unreachable :
+      `Notifications couldn’t be turned ${enable ? 'on' : 'off'} on this device${error.name && error.name !== 'Error' ? ` (${error.name})` : ''}.`;
   }
 }
 function pushPanel(settings = false) {
@@ -151,7 +161,7 @@ function pushPanel(settings = false) {
       if (error.status === 401) return;
       message.textContent = error.code === 'not_subscribed' ? 'Turn on notifications first.' :
         error.status === 502 ? 'The notification could not be sent. Try again.' :
-        error.status ? 'That did not work. Try again.' : 'Your computer can’t be reached. Is it on, and is Tailscale connected?';
+        error.status ? 'That did not work. Try again.' : unreachable;
     }
   }));
   return box;
@@ -159,77 +169,122 @@ function pushPanel(settings = false) {
 
 // --- request cards ---------------------------------------------------------------
 
+// A phone's loopback is the phone itself. Only offer the published viewer on
+// the app's own host there. Never follow a path or credentials from a request.
+function liveView(remote, host = location.hostname) {
+  const port = state.localViewerPort;
+  if (isLocal(host)) return Number.isInteger(port) && port > 0 && port <= 65535 ? `http://127.0.0.1:${port}/` : null;
+  const root = `https://${host}:8443/`;
+  return remote === root ? root : null;
+}
+
 function card(request) {
   const node = el('article', undefined, 'card'); node.id = request.id; node.tabIndex = -1;
-  node.append(el('div', kindNames[request.kind], 'kind'), el('h2', request.site));
-  if (request.page?.title) node.append(el('div', request.page.title));
+  const approval = request.kind === 'approval', handoff = request.kind === 'handoff';
+  const canType = request.kind === 'credentials' || request.kind === 'code';
+  const url = approval ? null : liveView(request.viewerUrl);
+  const heading = el('div', undefined, 'card-heading');
+  const expiry = el('span', '', 'expiry'); expiry.dataset.expires = request.expiresAt;
+  heading.append(el('div', kindNames[request.kind], 'kind'), expiry);
+  node.append(heading, el('h2', request.site));
+  if (request.page?.title) node.append(el('div', request.page.title, 'page-title'));
   if (request.page?.url) node.append(el('p', request.page.url, 'address'));
-  const meta = el('p', undefined, 'meta');
-  if (request.agent) meta.append(el('span', request.agent, 'agent'));
-  const expiry = el('span', '', 'expiry'); expiry.dataset.expires = request.expiresAt; meta.append(expiry); node.append(meta);
-  const form = el('form'); const fields = {};
+  if (request.agent) node.append(el('p', 'Requested by ' + request.agent, 'meta'));
+  const form = el('form'), entry = el('div'), fields = {};
+  form.append(entry);
   if (request.kind === 'credentials') {
-    fields.username = input(form, request.id + '-username', 'Username', { autocomplete: 'username', autocapitalize: 'none', autocorrect: 'off', spellcheck: 'false', maxlength: '1024', enterkeyhint: 'next' });
-    fields.password = input(form, request.id + '-password', 'Password', { type: 'password', autocomplete: 'current-password', spellcheck: 'false', maxlength: '1024', enterkeyhint: 'send' });
+    fields.username = input(entry, request.id + '-username', 'Username or email', { autocomplete: 'username', autocapitalize: 'none', autocorrect: 'off', spellcheck: 'false', maxlength: '1024', enterkeyhint: 'next' });
+    fields.password = input(entry, request.id + '-password', 'Password', { type: 'password', autocomplete: 'current-password', spellcheck: 'false', maxlength: '1024', enterkeyhint: 'send' });
     const reveal = button('Show password', 'quiet reveal', () => {
       const show = fields.password.type === 'password'; fields.password.type = show ? 'text' : 'password';
       reveal.textContent = show ? 'Hide password' : 'Show password'; reveal.setAttribute('aria-pressed', String(show));
     });
     reveal.setAttribute('aria-pressed', 'false');
-    form.append(reveal, el('p', 'Tap a field, then the key above the keyboard, and search your password manager for this site.', 'hint'));
+    const passwordLabel = entry.querySelectorAll('label')[1];
+    const row = el('div', undefined, 'field-heading');
+    entry.insertBefore(row, passwordLabel); row.append(passwordLabel, reveal);
+    entry.append(el('p', 'Search your password manager for ' + request.site + '. The box uses this login once.', 'hint'));
+    fields.username.addEventListener('keydown', event => {
+      if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); fields.password.focus(); }
+    });
   } else if (request.kind === 'code') {
-    fields.code = input(form, request.id + '-code', 'Code', { autocomplete: 'one-time-code', inputmode: 'numeric', autocapitalize: 'none', autocorrect: 'off', spellcheck: 'false', maxlength: '1024', enterkeyhint: 'send' });
+    fields.code = input(entry, request.id + '-code', 'Code', { autocomplete: 'one-time-code', inputmode: 'numeric', autocapitalize: 'none', autocorrect: 'off', spellcheck: 'false', maxlength: '1024', enterkeyhint: 'send' });
     const letters = button('Use letters', 'quiet reveal', () => {
       const numeric = fields.code.inputMode === 'numeric'; fields.code.inputMode = numeric ? 'text' : 'numeric';
       letters.textContent = numeric ? 'Use numbers' : 'Use letters'; fields.code.focus();
     });
     const heading = el('div', undefined, 'field-heading');
-    const label = form.querySelector('label'); form.insertBefore(heading, label); heading.append(label, letters);
+    const label = entry.querySelector('label'); entry.insertBefore(heading, label); heading.append(label, letters);
+    entry.append(el('p', 'The box uses the code once.', 'hint'));
+  } else if (approval) {
+    entry.append(el('p', request.note, 'action'), el('p', 'Allow this action once. No login details will be sent.', 'hint'));
   } else {
-    form.append(el('p', request.note));
-    let url = null;
-    try { url = new URL(request.viewerUrl); } catch {}
-    if (url && (url.protocol === 'https:' || (url.protocol === 'http:' && url.hostname === '127.0.0.1'))) {
-      const link = el('a', 'Open live view', 'live'); link.href = url.href; link.target = '_blank'; link.rel = 'noopener noreferrer'; form.append(link);
-      // The live view is on the computer this app comes from. Say so when a link points elsewhere.
-      if (url.hostname !== location.hostname) form.append(el('p', 'This link opens ' + url.host, 'address'));
+    entry.append(el('p', request.note, 'action'));
+    if (!url) entry.append(el('p', 'Live view is unavailable here. Open the viewer on the computer running the box.', 'hint'));
+  }
+  const msg = status('', 'message error');
+  const send = button(approval ? 'Allow once' : handoff ? 'Done' : 'Send', 'primary');
+  if (canType) send.type = 'submit';
+  else send.addEventListener('click', () => submit('answer'));
+  const deny = button(handoff ? 'Can’t' : 'Deny', 'quiet deny', () => submit('deny'));
+  const actions = el('div', undefined, 'actions'); actions.append(send, deny);
+  form.append(msg, actions);
+  const manual = el('div', undefined, 'manual');
+  const done = button('I finished in live view', 'primary', () => submit('handled'));
+  const required = fields.password || fields.code;
+  const update = () => { if (!node.dataset.busy && !node.dataset.answered) send.disabled = entry.hidden || (!!required && !required.value); };
+  if (url) {
+    const link = el('a', 'Open live view', 'live'); link.href = url; link.target = '_blank'; link.rel = 'noopener noreferrer';
+    if (handoff) entry.append(link);
+    else if (canType) {
+      const showManual = active => {
+        if (node.dataset.busy) return;
+        entry.hidden = actions.hidden = active; manual.hidden = !active;
+        msg.textContent = ''; update();
+      };
+      link.addEventListener('click', event => {
+        if (node.dataset.busy) { event.preventDefault(); return; }
+        showManual(true);
+      });
+      manual.hidden = true;
+      manual.append(el('p', 'Return here when you finish in the box. Nothing from this form will be sent.', 'hint'),
+        done, button('Back to form', 'quiet', () => showManual(false)));
+      form.append(link, manual);
     }
   }
-  if (request.kind !== 'handoff') form.append(el('p', 'Used once. Not saved.', 'hint'));
-  const msg = status('', 'message error');
-  const send = button(request.kind === 'handoff' ? 'Done' : 'Send', 'primary'); send.type = 'submit';
-  const deny = button(request.kind === 'handoff' ? 'Can’t' : 'Deny', 'quiet deny', () => submit(true));
-  const required = fields.password || fields.code;
-  const update = () => { if (!node.dataset.busy && !node.dataset.answered) send.disabled = !!required && !required.value; };
   // A password manager's fill may not announce itself, so the tick in countdown() checks too.
   node.update = update;
   for (const type of ['input', 'change', 'focusout']) form.addEventListener(type, update);
   update();
-  async function submit(denied) {
-    send.disabled = true; deny.disabled = true; msg.textContent = ''; node.dataset.busy = 'true';
+  async function submit(action) {
+    if (node.dataset.busy || node.dataset.gone || node.dataset.answered) return;
+    done.disabled = send.disabled = deny.disabled = true; msg.textContent = ''; node.dataset.busy = 'true';
     try {
-      await api('requests/' + encodeURIComponent(request.id) + (denied ? '/deny' : '/answer'),
-        denied ? {} : Object.fromEntries(Object.entries(fields).map(([key, field]) => [key, field.value])));
+      const body = action !== 'answer' ? {} : approval ? { allow: true } :
+        Object.fromEntries(Object.entries(fields).map(([key, field]) => [key, field.value]));
+      await api('requests/' + encodeURIComponent(request.id) + '/' + action, body);
       completed.add(request.id); node.dataset.answered = 'true';
       clearValues(form);
-      form.replaceChildren(el('p', denied ? 'Denied.' : 'Sent. You can go back to what you were doing.'));
+      form.replaceChildren(status(action === 'deny' ? 'Denied.' : approval ? 'Allowed once.' :
+        action === 'handled' || handoff ? 'Done. The agent can continue.' : 'Sent. You can go back to what you were doing.'));
       setTimeout(() => leave(request.id, node), 650);
     } catch (error) {
       delete node.dataset.busy;
       if (error.status === 401) return;
       msg.textContent = failure(error);
       if (error.status === 404 || error.status === 409) {
-        Object.values(fields).forEach(field => { field.value = ''; field.disabled = true; });
-      } else { update(); deny.disabled = false; }
+        node.dataset.answered = 'true'; clearValues(form); form.replaceChildren(msg);
+      } else { update(); done.disabled = deny.disabled = false; }
     }
   }
   form.addEventListener('submit', event => {
     event.preventDefault();
+    if (!canType || entry.hidden) return;
     // Return on the username goes to the password, not to a Send with no password.
     if (fields.password && !fields.password.value) { fields.password.focus(); return; }
-    if (!send.disabled) submit(false);
+    if (!send.disabled) submit('answer');
   });
-  form.append(msg, send, deny); node.append(form); return node;
+  node.append(form); return node;
 }
 function leave(id, node) {
   node.classList.add('leaving');
@@ -242,7 +297,7 @@ function retire(id, node) {
   clearValues(node);
   const ended = state.history.find(entry => entry.id === id)?.status;
   const why = ended === 'expired' ? 'This request expired.' : ended === 'cancelled' ? 'The agent withdrew this request.' :
-    ended === 'denied' ? 'This request was denied on another phone.' : 'This request was answered on another phone.';
+    ended === 'denied' ? 'Denied on another device.' : 'Answered on another device.';
   node.querySelector('form').replaceChildren(el('p', why));
   setTimeout(() => leave(id, node), 2500);
 }
@@ -264,23 +319,28 @@ function focusRequest() {
   }
   if (!target || !state || view !== 'requests') return;
   const node = document.getElementById(target.id);
-  if (node) { node.focus({ preventScroll: true }); node.scrollIntoView({ block: 'start' }); target = null; }
+  if (node && cards.get(target.id) === node) {
+    const field = desktop() && node.querySelector('input');
+    (field && field.getClientRects().length ? field : node).focus({ preventScroll: true }); node.scrollIntoView({ block: 'start' }); target = null;
+  }
   else if (Date.now() > target.until || completed.has(target.id) || state.history.some(entry => entry.id === target.id)) target = null;
 }
 
 // --- views -----------------------------------------------------------------------
 
 function buildRequests() {
-  requestsView = el('div');
+  requestsView = el('div', undefined, 'requests');
   const list = el('section'); list.id = 'cards'; list.setAttribute('aria-label', 'Pending requests');
   const banner = el('div'); banner.id = 'push-banner';
   const history = el('section'); history.id = 'history';
-  requestsView.append(el('h1', 'Requests', 'sr-only'), list, banner, history);
+  const aside = el('aside'); aside.append(banner, history);
+  requestsView.append(el('h1', 'Requests', 'sr-only'), list, aside);
   cards = new Map();
 }
 // Brings the cards and the history up to the state. A card that is still pending is never
 // rebuilt, so what is typed in it stays.
 function updateRequests() {
+  document.title = (state.requests.length ? `(${state.requests.length}) ` : '') + 'Agent Box';
   const banner = requestsView.querySelector('#push-banner'); banner.replaceChildren();
   if (!state.push.subscribed) banner.append(pushPanel());
   const list = requestsView.querySelector('#cards');
@@ -292,14 +352,19 @@ function updateRequests() {
     if (cards.has(request.id) || completed.has(request.id)) continue;
     const node = card(request); cards.set(request.id, node); list.append(node);
   }
-  if (!cards.size) list.append(el('p', 'Nothing waiting. We’ll let you know when you’re needed.', 'empty subtle'));
+  if (!cards.size) {
+    const empty = el('div', undefined, 'empty panel');
+    empty.append(el('h2', 'Nothing waiting.'), el('p', state.push.subscribed ?
+      'You’ll get a notification when an agent needs you.' : 'Keep this tab open to see new requests here.', 'subtle'));
+    list.append(empty);
+  }
   const history = requestsView.querySelector('#history'); history.replaceChildren(el('h3', 'Recent'));
   if (!state.history.length) history.append(el('p', 'No requests yet.', 'subtle'));
   for (const entry of state.history) {
     const ending = entry.kind === 'handoff' && entry.status === 'done' ? 'done' : endings[entry.status] || entry.status;
     const when = new Date(entry.at).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
     const row = el('p', undefined, 'history');
-    row.append(el('strong', entry.site), document.createTextNode(` · ${kindNames[entry.kind]} · ${ending} · ${when}`));
+    row.append(el('strong', entry.site), el('span', `${kindNames[entry.kind]} · ${ending} · ${when}`));
     history.append(row);
   }
 }
@@ -309,10 +374,10 @@ function settings() {
   const message = status('', 'message error');
   // Unpairing can only be undone with a new code from the computer, so it takes two taps.
   let armedUntil = 0;
-  const unpair = button('Unpair this phone', 'quiet danger', async () => {
+  const unpair = button('Unpair this device', 'quiet danger', async () => {
     if (Date.now() > armedUntil) {
-      armedUntil = Date.now() + 4000; unpair.textContent = 'Tap again to unpair';
-      setTimeout(() => { unpair.textContent = 'Unpair this phone'; }, 4000); return;
+      armedUntil = Date.now() + 4000; unpair.textContent = 'Confirm unpair';
+      setTimeout(() => { unpair.textContent = 'Unpair this device'; }, 4000); return;
     }
     try { await api('unpair', {}); forget(); } catch (error) { if (error.status !== 401) message.textContent = failure(error); }
   });
@@ -325,7 +390,7 @@ function render() {
     if ((link.id === 'settings-link') === (next === 'settings')) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
   });
-  if (next === 'pair') { if (view !== next) pair(); view = next; return; }
+  if (next === 'pair') { document.title = 'Agent Box'; if (view !== next) pair(); view = next; return; }
   if (!state) { main.replaceChildren(status('Connecting to your computer…')); view = ''; return; }
   if (!requestsView) buildRequests();
   updateRequests();   // also behind Settings, so the cards follow the state
@@ -353,7 +418,7 @@ async function start() {
     } catch (error) {
       if (run !== generation || error.status === 401) return;
       // One failure is often the phone waking up. Say so only when it repeats.
-      if (++failures > 1) notice('Your computer can’t be reached. Is it on, and is Tailscale connected? Retrying…');
+      if (++failures > 1) notice(unreachable + ' Retrying…');
       await new Promise(resolve => setTimeout(resolve, failures > 1 ? 3000 : 400)); first = true;
     } finally { clearTimeout(timeout); }
   }
@@ -371,6 +436,10 @@ if ('serviceWorker' in navigator) {
 }
 window.addEventListener('hashchange', render);
 window.addEventListener('pageshow', () => { if (token && !document.hidden) start(); });
-document.addEventListener('visibilitychange', () => { if (document.hidden) pause(); else if (token) start(); });
+document.addEventListener('visibilitychange', () => {
+  // Keep the desktop tab count current even without notification permission.
+  if (document.hidden) { if (!desktop()) pause(); }
+  else if (token) start();
+});
 setInterval(countdown, 1000);
 render();

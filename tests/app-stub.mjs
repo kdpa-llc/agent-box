@@ -14,14 +14,14 @@ export function makeStub() {
   function add(kind = 'credentials', extra = {}) {
     const id = 'r_' + String(++sequence).padStart(8, '0');
     const request = { id, kind, site: kind === 'credentials' ? 'github.com' : kind === 'code' ? 'example.com' : 'accounts.example.org',
-      page: { title: kind === 'credentials' ? 'Sign in to GitHub' : 'Verify your account', url: kind === 'credentials' ? 'https://github.com/login' : 'https://example.com/verify' },
-      agent: 'Claude: publish the package', note: kind === 'handoff' ? 'Finish the security check.' : null,
-      viewerUrl: kind === 'handoff' ? 'https://example.org/live' : null,
+      page: { title: kind === 'credentials' ? 'Sign in to GitHub' : 'Verify your account', url: kind === 'credentials' ? 'https://github.com/login' : kind === 'handoff' ? 'https://accounts.example.org/verify' : 'https://example.com/verify' },
+      agent: 'Alex', note: kind === 'handoff' ? 'Finish the security check.' : null,
+      viewerUrl: kind === 'handoff' ? 'https://mac.example.ts.net:8443/' : null,
       status: 'pending', createdAt: Date.now(), expiresAt: Date.now() + 1800000, ...extra };
     requests.push(request); change(); return request;
   }
   function change() { rev++; for (const wake of waiters) wake(); }
-  function snapshot() { return { rev, version: '1.5.0', device: { id: 'd_test', name: deviceName },
+  function snapshot() { return { rev, version: '1.5.0', localViewerPort: 6680, device: { id: 'd_test', name: deviceName },
     push: { publicKey: key.getPublicKey().toString('base64url'), subscribed }, requests, history: history.slice(0, 30) }; }
   function finish(request, status) {
     requests = requests.filter(r => r !== request);

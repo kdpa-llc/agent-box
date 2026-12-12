@@ -14,6 +14,7 @@
     <key>PATH</key><string>__PATH__</string>
     <key>BOX_BROKER_DIR</key><string>__DIR__</string>
     <key>BOX_BROKER_PORT</key><string>__PORT__</string>
+    <key>BOX_VIEW_PORT</key><string>__VIEW_PORT__</string>
     <key>BOX_CDP_PORT</key><string>__CDP_PORT__</string>
   </dict>
   <key>RunAtLoad</key><true/>
