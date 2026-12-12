@@ -20,7 +20,7 @@ Give Claude Code, Codex and other coding agents their own Linux desktop with a r
 [![GitHub Last Commit][commit-badge]][commits]
 [![PRs Welcome][prs-badge]][contributing]
 
-[🚀 Quick start](#-quick-start) · [🧰 Container tools](#-choose-a-container-tool) · [🔐 Passwords](#-passwords) · [⌨️ Commands](#️-cli-reference) · [💖 Support](#-support-the-project)
+[🚀 Quick start](#-quick-start) · [🧰 Container tools](#-choose-a-container-tool) · [📲 Sign in from your computer or phone](#-sign-in-from-your-computer-or-phone) · [🔐 Passwords](#-passwords) · [⌨️ Commands](#️-cli-reference) · [💖 Support](#-support-the-project)
 
 <img src="https://raw.githubusercontent.com/kdpa-llc/agent-box/main/docs/desktop.png" alt="The agent box desktop: Chromium with a taskbar, as seen in the web viewer" width="720">
 
@@ -31,6 +31,7 @@ Coding agents are good at the web until a site wants a login, blocks headless br
 - 🖥️ **A real desktop**: Linux, Chromium and a taskbar, viewable in any browser.
 - 🤖 **Driven with Playwright**: agents use `playwright-cli` over Chromium's remote-control port instead of clicking on pixels, with desktop screenshots and mouse and keyboard control when they need them.
 - 📱 **Watch and take over from your phone** through the web viewer and Tailscale.
+- 📲 **Sign in from your computer or phone**: answer a request in the sign-in app. You can grant permission once, enter a login or open the viewer.
 - 🔐 **Passwords agents don't see**: a KeePassXC vault inside the box. Agents type entries into the right page, on the right site only, without the values reaching their output.
 - 📥 **Downloads and uploads**: files the browser downloads stay in the box until an agent copies them out, and agents upload files from your machine into pages.
 - 🍪 **Logins that persist** between runs.
@@ -118,11 +119,11 @@ playwright-cli -s=my-task detach              # leaves the browser running for o
 ```
 
 - Each agent uses its own `playwright-cli` session and its own tab, so several can share the box.
-- In T3 Code, the skill opens the box's live desktop in the session's browser panel while the agent works. This shows the shared screen, including whichever tab is in front. A connected viewer keeps the box awake.
+- In T3 Code, the agent can show the box's live desktop in the session's browser panel when you want to watch or take over. This shows the shared screen, including whichever tab is in front. A connected viewer keeps the box awake.
 - Uploads work too: the agent clicks a file input and runs `playwright-cli upload <file on your machine>`.
 - `agent-box hold <minutes>` keeps the box awake while an agent waits, for example for you.
 - Playwright scripts can connect with `chromium.connectOverCDP('http://127.0.0.1:9222')`.
-- When a sign-in needs you, the skill has the agent send a link or code that you approve on your phone, where your passkeys are. The box has no passkeys of its own. The agent gives you the viewer address only for steps a link can't do, such as a CAPTCHA or a payment.
+- When a sign-in needs you, the skill has the agent send a link or code that you approve on your phone, where your passkeys are. The box has no passkeys of its own. With [the login broker](#-sign-in-from-your-computer-or-phone) on, the agent asks your paired devices for permission, a password, a code or help with `agent-box login`. It gives you the viewer address only for steps a link can't do, such as a CAPTCHA or a payment.
 
 ## 📱 Watch and take over
 
@@ -135,6 +136,38 @@ playwright-cli -s=my-task detach              # leaves the browser running for o
 
   `agent-box url` prints the phone address. Turn the phone sideways for a bigger view; the keyboard button is in the side bar.
 - **Open the viewer when the box is off (macOS):** run `agent-box door on` once. It adds a 15 MB login service on port 6080 that starts the box when the address is opened, and shows a "Starting…" page meanwhile. The box's own viewer moves to port 6090. Without it, the address only works while the box runs. `agent-box door off` removes it.
+
+## 📲 Sign in from your computer or phone
+
+An agent can ask for permission, a login or a one-time code without opening the desktop. Check the action, site and page address before you answer. Only the first answer counts, even if several devices get the notification.
+
+### Pair your devices
+
+1. Run `agent-box broker on` on the computer running the box. It needs Node 20 or newer. On a Mac the service starts at login. On Linux it runs until the computer restarts.
+2. On that computer, open http://127.0.0.1:6070/ in your browser. For a phone or another computer, use the Tailscale instructions below.
+3. Run `agent-box broker pair` on the computer running the box. Enter the eight-character code in the app. The code works once for ten minutes. Use a fresh code for each device or browser.
+4. In Settings, turn on notifications and send a test. You can also keep the Requests tab open. The number in its title shows how many requests are waiting.
+
+For access from your phone or another computer, run the following command once on the Mac. On Linux, use `tailscale` in place of the full path.
+
+```bash
+/Applications/Tailscale.app/Contents/MacOS/Tailscale serve --bg --https=8444 http://127.0.0.1:6070
+```
+
+Open the Tailscale address from `agent-box broker status`. On iPhone use Safari, then Share and Add to Home Screen. **Open the Home Screen app before pairing** so it can receive notifications. The [viewer](#-watch-and-take-over) has its own Tailscale setup on port 8443.
+
+### Answer a request
+
+- `agent-box login example.com --ask "Create a free account"` offers **Allow once** and **Deny**. Allow once tells the agent it can take the action shown. The broker sends no login details and takes no action on the site.
+- `agent-box login example.com` asks for a username and password. Search your password manager for the site on the card. On a computer, Enter moves from username to password, then sends the form. The broker keeps the values in memory for up to five minutes and drops them once it types the password.
+- `--code` asks for a code and holds it for up to two minutes. With either form, **Open live view** lets you finish in the box. Return to the card and choose **I finished in live view**. This discards the form without sending it. **Back to form** lets you keep editing.
+- `--human` asks you to handle a step such as a CAPTCHA in the viewer. Return to the app and tap **Done** when you finish.
+
+A request keeps the box awake while it waits, up to 30 minutes. The app shows the [desktop layout](docs/app/requests-desktop.png) on wide screens and [one column](docs/app/permission.png) on a phone.
+
+To remove a device, find its ID with `agent-box broker status` and run `agent-box broker unpair <id>`. To disable requests, run `agent-box broker unpair --all` and `agent-box broker off`. If any device stays paired, the next login request can start the service again.
+
+See [the broker contract](docs/broker.md) for request types, commands and exit codes.
 
 ## 🔐 Passwords
 
@@ -180,7 +213,12 @@ playwright-cli -s=my-task detach              # leaves the browser running for o
 | `desktop/`                            | Taskbar, KeePassXC and KasmVNC settings                               |
 | `chromium-seccomp.json`               | Lets Chromium keep its sandbox under Docker and Podman; regenerate it with `npm run update:seccomp` |
 | `box-door.py`, `agent-box-door.plist` | The optional front door on macOS (`agent-box door on`)                |
+| `box-broker.mjs`, `box-broker-push.mjs` | The login broker and its client (`agent-box login`, `agent-box broker`), and its Web Push |
+| `agent-box-broker.plist`              | The broker's login service on macOS (`agent-box broker on`)          |
+| `app/`                                | The sign-in app the broker serves                                       |
+| `docs/broker.md`                      | The contract between the broker, the command and the sign-in app        |
 | `tests/smoke.sh`                      | End-to-end test on a real box                                         |
+| `tests/broker-check.mjs`              | Checks the broker with stand-ins for the box, the app and the push service |
 
 ## ⌨️ CLI reference
 
@@ -206,6 +244,8 @@ playwright-cli -s=my-task detach              # leaves the browser running for o
 | `agent-box door on\|off`                                         | (macOS) Always-on helper so the viewer address starts the box           |
 | `agent-box secret list\|save\|rm\|open`                          | Manage the vault; `open` shows the password manager on the box's screen |
 | `agent-box type-secret <name> [--username\|--totp] [--no-enter] [--page <text>]` | Type a vault entry into the field an agent clicked, on the entry's site |
+| `agent-box login <site> [--username\|--password\|--code\|--ask "<one action>"\|--human "<what to do>"\|--cancel]` | Ask paired devices for permission, a login, a code or a manual step |
+| `agent-box broker on\|off\|status\|pair\|unpair\|test`         | The login broker: start or stop it, pair a device, send a test notification |
 | `agent-box pick "<what to do>" --page <text> [--click]` | Ask a fast decision model which element on that page does it, and click it when the model is sure. Optional and paid per call (see below) |
 | `agent-box setup [--runtime T] [--skills-dir D]... [--no-skills]` | Install tools, image and agent skill                                   |
 | `agent-box uninstall [--all]`                                    | Undo setup; `--all` also deletes the image, logins and passwords        |
@@ -261,13 +301,18 @@ Measured on an Apple silicon Mac.
 - Chromium keeps its sandbox. Under Docker and Podman the box uses [Docker's default seccomp profile][moby-seccomp] plus the three calls the sandbox needs, instead of `--no-sandbox`.
 - With Apple's `container`, each box is its own VM. With Docker or Podman on Linux, it's a container sharing the host's kernel.
 
+- The login broker listens on 127.0.0.1 only, and Tailscale Serve publishes its app to your tailnet. Each browser or device pairs with a code that only a program on the machine can make, and gets its own token.
+- Any program running as you can ask for a login through the broker, and can read a password field in the box in the moment after it's filled. The app shows the page the broker itself saw, so check the site before you send. The broker types only on that site, and empties the field about 3 seconds after a password.
+- Anyone holding a paired device can answer requests. If you lose one, run `agent-box broker unpair --all`.
+- Logins sent from the app stay in the broker's memory only, are used once, and never go to disk, logs, notifications or the agent.
+
 - `pick` is off until you save a key. When on, it sends the page outline described under "Fast element picks" to OpenRouter, TypeSafe or OpenAI.
 
 See [SECURITY.md][security] to report a vulnerability.
 
 ## 🩺 Troubleshooting
 
-Start with `agent-box doctor`: it checks the container tool, the image, ports, playwright-cli, the agent skill, the phone viewer and disk space, and prints how to fix each problem. Then:
+Start with `agent-box doctor`: it checks the container tool, the image, ports, playwright-cli, the agent skill, the phone viewer, the login broker and disk space, and prints how to fix each problem. Then:
 
 ```bash
 agent-box status
@@ -278,7 +323,9 @@ agent-box logs
 - **"browser doesn't answer":** `agent-box logs` shows why. On Docker or Podman, a loop of "chromium exited, restarting" means the seccomp profile wasn't applied.
 - **"docker isn't running":** start Docker Desktop or OrbStack, or `colima start`. With Colima chosen in setup, `agent-box up` starts it for you.
 - **The phone saves a file instead of showing the viewer:** the box is off. Run `agent-box up`, or `agent-box door on` on a Mac.
-- **A port is already in use:** set `BOX_CDP_PORT` and `BOX_VIEW_PORT`.
+- **A port is already in use:** set `BOX_CDP_PORT` and `BOX_VIEW_PORT`, or `BOX_BROKER_PORT` for the login broker.
+- **`agent-box login` exits 8:** no device is paired, or the broker can't start. `agent-box broker status` says which; its log is `~/Library/Logs/agent-box-broker.log` on a Mac.
+- **No notification arrives:** check the notification permission for this site in your browser. On iPhone, open the app from the Home Screen. Turn on notifications in the app and run `agent-box broker test`.
 - **A tab disappeared:** `agent-box tidy log` lists the tabs the box closed, when and why. To keep idle tabs longer, raise `BOX_TAB_STALE_MINUTES`. If tabs are closed for lack of memory, give the box more with `BOX_MEMORY`.
 - **A tab shows "Aw, Snap":** the box ran out of memory and stopped that tab to stay alive. Close tabs you don't need (`agent-box tabs`), or raise `BOX_MEMORY`.
 - **The build fails for lack of space:** Apple's `container` needs about 5 GB free while it builds.
@@ -291,13 +338,13 @@ agent-box logs
 **Remove:**
 
 ```bash
-agent-box uninstall          # skill links, front door, running box; keeps logins and passwords
-agent-box uninstall --all    # also deletes the image and the box's storage, with its logins and passwords
+agent-box uninstall          # skill links, front door, login broker, running box; keeps logins and passwords
+agent-box uninstall --all    # also deletes the image, the box's storage with its logins and passwords, and paired devices
 npm rm -g kdpa-agent-box
 brew uninstall container     # if you used it and nothing else does
 ```
 
-Turn off the phone viewer with `tailscale serve --https=8443 off`.
+Turn off the phone viewer with `tailscale serve --https=8443 off`, and the broker's app with `tailscale serve --https=8444 off`.
 
 ## 🤝 Contributing
 
@@ -306,6 +353,7 @@ Found a bug 🐛, have an idea ✨, or want to improve the docs? Contributions a
 ```bash
 npm install      # dev tools and the commit-message hook
 npm run lint     # shellcheck
+npm run test:broker   # the login broker, with stand-ins; no box needed
 npm test         # end-to-end smoke test on a real box
 ```
 

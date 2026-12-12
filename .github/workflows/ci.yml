@@ -39,6 +39,9 @@ jobs:
       - name: Check shell scripts
         run: npm run lint
 
+      - name: Check the login broker
+        run: npm run test:broker
+
       - name: Check release notes
         run: npm run check:release-notes
 
@@ -66,10 +69,14 @@ jobs:
         run: |
           npm pack --dry-run --json > "$RUNNER_TEMP/pack.json"
           python3 - "$RUNNER_TEMP/pack.json" <<'PY'
-          import json, sys
-          files = {f["path"] for f in json.load(open(sys.argv[1]))[0]["files"]}
+          import json, os, sys
+          packages = json.load(open(sys.argv[1]))
+          package = packages[0] if isinstance(packages, list) else packages["kdpa-agent-box"]
+          files = {f["path"] for f in package["files"]}
           need = {"agent-box", "Containerfile", "entrypoint.sh", "box-vault", "box-type", "box-tidy", "box-viewer", "box-quit-browser",
-                  "desktop/kasmvnc.yaml", "chromium-seccomp.json", "skills/agent-box/SKILL.md", "LICENSE", "README.md"}
+                  "desktop/kasmvnc.yaml", "chromium-seccomp.json", "skills/agent-box/SKILL.md", "LICENSE", "README.md",
+                  "box-broker.mjs", "box-broker-push.mjs", "agent-box-broker.plist", "app/index.html", "app/app.js"}
+          need |= {os.path.join(root, name) for root, _, names in os.walk("app") for name in names}
           missing = need - files
           assert not missing, f"missing from the package: {sorted(missing)}"
           print(f"{len(files)} files in the package")
@@ -116,6 +123,17 @@ jobs:
 
       - name: Smoke test
         run: tests/smoke.sh
+
+      # Use the Chromium we just built. The app, broker and fake site only need
+      # loopback. Mount the runner's Node 22 so it stays out of the box image.
+      - name: Check the sign-in app on desktop and mobile
+        if: matrix.runtime == 'docker' && matrix.arch == 'x64'
+        run: |
+          image=$(docker image ls --quiet agent-box)
+          test -n "$image"
+          docker run --rm --init --network none --shm-size=256m -e CHROME_BIN=/usr/bin/chromium \
+            -v "$(command -v node):/usr/local/bin/node:ro" -v "$PWD:/test:ro" \
+            --entrypoint /usr/local/bin/node "$image" /test/tests/app-check.mjs
 
       - name: Uninstall
         run: |
