@@ -79,7 +79,7 @@ When using Agent Box:
 ### Browser Control and the Viewer
 
 - Chromium's remote-control port (CDP) gives full control of the browser, including its cookies. It's published on 127.0.0.1 only, so any local process on the machine can use it. Chromium refuses CDP connections from web pages
-- The viewer is published on 127.0.0.1 only and has a VNC password (8 random characters, kept in the box's storage). The viewer's start page passes it on only when opened in its own tab, not inside another page's frame, so a web page open on the same machine can neither connect to the desktop nor show it to you in a frame. Programs on the machine itself can read the start page
+- The viewer is published on 127.0.0.1 only. KasmVNC itself listens on container loopback (`127.0.0.1:6081`) with HTTP Basic Auth (random password kept in `/data/vnc/password`), and `box-viewer` fronts it on `:6080`: it sets `X-Frame-Options: DENY` and `Content-Security-Policy: frame-ancestors 'none'`, rejects cross-origin HTTP and WebSocket connections (`Origin` must match `Host`), and issues an `HttpOnly; SameSite=Strict` session cookie only on top-level tab navigations. So a web page open on the same machine can neither connect to the desktop nor show it to you in a frame. Programs on the machine itself can read the viewer root page
 - The box runs on its own container network (`agent-box`), so other containers can't reach its browser-control or viewer ports
 - Chromium's own password manager is turned off by policy, so passwords live only in the vault
 

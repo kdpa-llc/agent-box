@@ -26,7 +26,7 @@ SKILL="$HERE/skills/agent-box"
 SKILL_DIRS=("${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills" "$HOME/.agents/skills")   # Claude Code; Codex and other agents
 
 # The image tag is a checksum of the files it's built from, so an update rebuilds it.
-BUILD_FILES=(Containerfile entrypoint.sh box-quit-browser box-vault box-type box-tidy desktop/tint2rc desktop/agent-box-passwords.desktop desktop/keepassxc.ini)
+BUILD_FILES=(Containerfile entrypoint.sh box-quit-browser box-vault box-type box-tidy box-viewer desktop/tint2rc desktop/agent-box-passwords.desktop desktop/keepassxc.ini desktop/kasmvnc.yaml)
 TAG=$(cd "$HERE" && cat "${BUILD_FILES[@]}" | cksum | cut -d' ' -f1)
 IMAGE="agent-box:$TAG"
 STAMP="$CACHE/image-$TAG.built"   # when this image was built, for the browser refresh
@@ -448,11 +448,11 @@ case "${1:-help}" in
     # Screenshot of the whole desktop, for when the page alone is not enough.
     need_box
     out="${2:-/tmp/agent-box-$(date +%Y%m%d-%H%M%S)-$$.png}"
-    in_box "$NAME" sh -c "DISPLAY=:1 scrot -o /tmp/shot-$$.png"
-    in_box "$NAME" cat "/tmp/shot-$$.png" > "$out"; in_box "$NAME" rm -f "/tmp/shot-$$.png"; echo "$out" ;;
+    in_box -u agent "$NAME" sh -c "DISPLAY=:1 XAUTHORITY=/home/agent/.Xauthority scrot -o /tmp/shot-$$.png"
+    in_box -u agent "$NAME" cat "/tmp/shot-$$.png" > "$out"; in_box -u agent "$NAME" rm -f "/tmp/shot-$$.png"; echo "$out" ;;
   x)
     # Raw mouse/keyboard on the desktop, e.g. `agent-box x mousemove 640 400 click 1`.
-    shift; in_box "$NAME" env DISPLAY=:1 xdotool "$@" ;;
+    shift; in_box -u agent "$NAME" env DISPLAY=:1 XAUTHORITY=/home/agent/.Xauthority xdotool "$@" ;;
   exec)
     shift; in_box "$NAME" "$@" ;;
   logs)
@@ -715,7 +715,7 @@ case "${1:-help}" in
         if browser=$(curl -sf -m 2 "$CDP/json/version"); then
           pass "browser answers on $CDP ($(printf '%s' "$browser" | sed -n 's/.*"Browser": *"\([^"]*\)".*/\1/p'))"
         else fail "browser doesn't answer on $CDP" "agent-box logs; then agent-box down && agent-box up"; fi
-        curl -sf -m 2 -o /dev/null "http://127.0.0.1:$(viewer_port)/vnc.html" && pass "viewer answers" || fail "viewer doesn't answer" "agent-box logs"
+        curl -sf -m 2 -o /dev/null "http://127.0.0.1:$(viewer_port)/" && pass "viewer answers" || fail "viewer doesn't answer" "agent-box logs"
       else
         note "box is stopped; agent-box up starts it"
         port_busy "$CDP_PORT" && fail "port $CDP_PORT is taken by something else" "stop it, or set BOX_CDP_PORT to a free port"

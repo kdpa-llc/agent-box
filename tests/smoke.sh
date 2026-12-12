@@ -50,14 +50,51 @@ trap 'echo "FAIL: line $LINENO: $BASH_COMMAND" >&2; "$BOX" logs 2>&1 | tail -n 4
 step "start the box ($RT)"
 "$BOX" up
 curl -sf "http://127.0.0.1:$BOX_CDP_PORT/json/version" >/dev/null || fail "no browser control on $BOX_CDP_PORT"
-curl -sf "http://127.0.0.1:$BOX_VIEW_PORT/vnc.html" >/dev/null || fail "no viewer on $BOX_VIEW_PORT"
+curl -sf "http://127.0.0.1:$BOX_VIEW_PORT/" >/dev/null || fail "no viewer on $BOX_VIEW_PORT"
 
-step "the viewer needs its password, and its start page carries it"
-curl -sf "http://127.0.0.1:$BOX_VIEW_PORT/" | grep 'password=[A-Za-z0-9]\{8\}' >/dev/null || fail "the viewer link has no password"
-types=$("$BOX" exec python3 -c 'import socket
-s = socket.create_connection(("127.0.0.1", 5900), timeout=5); s.recv(12); s.sendall(b"RFB 003.008\n")
-n = s.recv(1)[0]; print(list(s.recv(n)) if n else [])')
-[ "$types" = "[2]" ] || fail "VNC offers security types $types; expected only a password (2)"
+step "the viewer blocks framing and cross-origin sockets, and KasmVNC requires auth"
+headers=$(curl -sS -D - -o /dev/null "http://127.0.0.1:$BOX_VIEW_PORT/")
+printf '%s\n' "$headers" | grep -i '^x-frame-options: *deny' >/dev/null || fail "viewer missing X-Frame-Options: DENY"
+printf '%s\n' "$headers" | grep -i "content-security-policy:.*frame-ancestors 'none'" >/dev/null || fail "viewer missing frame-ancestors CSP"
+cookie=$(printf '%s\n' "$headers" | tr -d '\r' | sed -n 's/^[Ss]et-[Cc]ookie: *\(abx_vnc=[^;]*\).*/\1/p' | head -n 1)
+[ -n "$cookie" ] || fail "viewer root did not set the session cookie"
+frame_code=$(curl -s -o /dev/null -w '%{http_code}' -H 'Sec-Fetch-Dest: iframe' "http://127.0.0.1:$BOX_VIEW_PORT/")
+[ "$frame_code" = 403 ] || fail "viewer allowed iframe request (HTTP $frame_code)"
+direct_code=$("$BOX" exec curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:6081/)
+[ "$direct_code" = 401 ] || fail "KasmVNC on :6081 returned $direct_code without Basic Auth; expected 401"
+python3 - "$BOX_VIEW_PORT" "$cookie" "$BOX" <<'PY' || fail "viewer WebSocket security check failed"
+import socket, subprocess, sys, time
+port, cookie, box = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+def ws_status(extra_headers):
+    s = socket.create_connection(("127.0.0.1", port), timeout=5)
+    req = (
+        f"GET /websockify HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+        f"Upgrade: websocket\r\nConnection: Upgrade\r\n"
+        f"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+        f"Sec-WebSocket-Protocol: binary\r\n"
+        + extra_headers + "\r\n"
+    )
+    s.sendall(req.encode())
+    line = s.recv(4096).split(b"\r\n", 1)[0].decode("latin-1", "replace")
+    return s, int(line.split(" ")[1])
+s, code = ws_status(f"Origin: http://127.0.0.1:{port}\r\n")
+s.close()
+assert code == 401, f"ws without cookie returned {code}, expected 401"
+s, code = ws_status(f"Origin: https://evil.example\r\nCookie: {cookie}\r\n")
+s.close()
+assert code == 403, f"ws with foreign origin returned {code}, expected 403"
+s, code = ws_status(f"Origin: http://127.0.0.1:{port}\r\nCookie: {cookie}\r\n")
+assert code == 101, f"ws with valid origin+cookie returned {code}, expected 101"
+count = subprocess.check_output([box, "exec", "cat", "/tmp/box-viewers"], text=True).strip()
+assert count == "1", f"expected 1 active viewer while socket open, got {count!r}"
+s.close()
+for _ in range(20):
+    count = subprocess.check_output([box, "exec", "cat", "/tmp/box-viewers"], text=True).strip()
+    if count == "0":
+        break
+    time.sleep(0.1)
+assert count == "0", f"expected 0 active viewers after close, got {count!r}"
+PY
 
 step "a sign-in form on example.com in tab A, and tab B in front"
 pw attach --cdp="http://127.0.0.1:$BOX_CDP_PORT" >/dev/null
