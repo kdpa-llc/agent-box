@@ -15,7 +15,9 @@ let registration;
 const kindNames = { credentials: 'Sign in', code: 'Code', handoff: 'Your turn', approval: 'Permission' };
 const endings = { done: 'used', unused: 'not used', denied: 'denied', expired: 'expired', cancelled: 'withdrawn',
   approved: 'allowed once', handled: 'finished in live view' };
-const desktop = () => matchMedia('(min-width: 820px) and (pointer: fine)').matches;
+// A desktop with just a keyboard can report no pointing device at all.
+// Avoid raising the on-screen keyboard on touch devices.
+const desktop = () => matchMedia('(min-width: 820px)').matches && !matchMedia('(pointer: coarse)').matches && !appleTouch();
 const isLocal = host => host === '127.0.0.1' || host === 'localhost';
 const local = isLocal(location.hostname);
 const unreachable = local ? 'The sign-in service is offline. Check agent-box broker status.' :

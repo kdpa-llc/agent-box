@@ -94,7 +94,7 @@ try {
     const { data } = await cdp('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
     if (process.env.APP_CHECK_SHOTS) await writeFile(join(root, 'docs/app', name), Buffer.from(data, 'base64'));
   };
-  await mkdir(join(root, 'docs/app'), { recursive: true });
+  if (process.env.APP_CHECK_SHOTS) await mkdir(join(root, 'docs/app'), { recursive: true });
   await dimensions(); await cdp('Page.navigate', { url: origin }); await has('Pair this device');
   const headers = await fetch(origin); assert.equal(headers.headers.get('cache-control'), 'no-cache');
   assert.equal(headers.headers.get('content-security-policy'), "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
@@ -355,6 +355,7 @@ process.stdin.on('end', () => {
     child.once('exit', resolve); child.kill('SIGTERM');
     const timer = setTimeout(() => child.kill('SIGKILL'), 3000); timer.unref();
   })));
-  // Only this run’s own temporary profile is removed.
-  await rm(scratch, { recursive: true, force: true });
+  // Chrome's subprocesses can finish writing the profile just after the
+  // main process exits. Retry transient ENOTEMPTY on our temporary directory.
+  await rm(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
 }
