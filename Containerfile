@@ -43,6 +43,18 @@ COPY desktop/agent-box-passwords.desktop /usr/share/applications/
 COPY desktop/keepassxc.ini /etc/agent-box/keepassxc.ini
 COPY desktop/kasmvnc.yaml /etc/kasmvnc/kasmvnc.yaml
 
+# The pinned viewer binds this callback once per RFB connection. Check the
+# hook before patching, so a changed upstream bundle fails the image build.
+COPY desktop/kasm-paste.js /tmp/kasm-paste.js
+RUN python3 -c 'from pathlib import Path; \
+    bundle, = Path("/usr/share/kasmvnc/www/assets").glob("ui-*.js"); \
+    source = bundle.read_text(); \
+    hook = "this._keyboard.onkeyevent=this._handleKeyEvent.bind(this)"; \
+    assert source.count(hook) == 1, "KasmVNC keyboard callback changed"; \
+    patched = source.replace(hook, "this._keyboard.onkeyevent=agentBoxPaste(this,this._handleKeyEvent.bind(this))"); \
+    bundle.write_text(patched + "\n" + Path("/tmp/kasm-paste.js").read_text())' \
+    && rm /tmp/kasm-paste.js
+
 WORKDIR /home/agent
 EXPOSE 6080 9223
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
