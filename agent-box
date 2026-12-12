@@ -22,7 +22,7 @@ SKILL="$HERE/skills/agent-box"
 SKILL_DIRS=("${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills" "$HOME/.agents/skills")   # Claude Code; Codex and other agents
 
 # The image tag is a checksum of the files it's built from, so an update rebuilds it.
-BUILD_FILES=(Containerfile entrypoint.sh box-quit-browser box-vault box-type box-tidy box-viewer desktop/tint2rc desktop/agent-box-passwords.desktop desktop/keepassxc.ini desktop/kasmvnc.yaml)
+BUILD_FILES=(Containerfile entrypoint.sh box-quit-browser box-vault box-type box-tidy box-viewer desktop/tint2rc desktop/agent-box-passwords.desktop desktop/keepassxc.ini desktop/kasmvnc.yaml desktop/kasm-paste.js)
 TAG=$(cd "$HERE" && cat "${BUILD_FILES[@]}" | cksum | cut -d' ' -f1)
 IMAGE="agent-box:$TAG"
 STAMP="$CACHE/image-$TAG.built"   # when this image was built, for the browser refresh

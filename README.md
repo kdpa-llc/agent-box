@@ -126,7 +126,7 @@ playwright-cli -s=my-task detach              # leaves the browser running for o
 
 ## 📱 Watch and take over
 
-- **On the same machine:** open http://127.0.0.1:6080/. The viewer runs [KasmVNC][kasmvnc]: in Chrome it syncs copy-paste (text and images) seamlessly, maps macOS `⌘C`/`⌘V` shortcuts, and resizes the desktop to fit your window. The viewer blocks framing and cross-origin connections, so bookmark the address itself.
+- **On the same machine:** open http://127.0.0.1:6080/. [KasmVNC][kasmvnc] resizes the desktop to fit your window. In Chrome, allow clipboard access to copy text and images between your computer and the box. On a Mac, use `⌘C` and `⌘V`. After switching back to the viewer, you can paste into a focused field without clicking it again. To keep your local clipboard out of the box, turn off **Clipboard Up** in the viewer settings. The viewer blocks framing and cross-origin connections, so bookmark the address itself.
 - **From your phone:** install Tailscale on the phone and the machine, signed in to the same account. Then run this once on the machine (on Linux, the command is just `tailscale`). It makes the viewer reachable from your own devices only, not from the internet:
 
   ```bash
