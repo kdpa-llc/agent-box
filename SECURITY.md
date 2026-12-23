@@ -55,6 +55,8 @@ When using Agent Box:
 3. **Keep the Ports Local**: The browser-control port and the viewer listen on 127.0.0.1 only. Don't forward or publish them
 4. **Share the Viewer Privately**: Use Tailscale Serve, which reaches only your tailnet (every device and person its access rules allow), rather than a public tunnel. Never use Tailscale Funnel for the viewer
 5. **Trust Your Agents**: Everything the box can reach, the agents driving it can reach too
+6. **Check the Site Before You Send a Login**: The sign-in app shows the page the box has open. Deny a request you didn't expect, or one for a site that doesn't match
+7. **Unpair a Lost Device**: Run `agent-box broker unpair --all`, then pair your devices again
 
 ### For Contributors
 
@@ -92,6 +94,19 @@ When using Agent Box:
 ### The Front Door (macOS)
 
 - `agent-box door on` installs a login service that listens on 127.0.0.1:6080 and starts the box when that address is opened. It starts the box only for a page someone opened (a navigation), not for a request a web page makes in the background
+
+### The Login Broker
+
+- `agent-box broker on` runs a small service on this machine. Agents talk to it over a Unix socket in its own folder (`~/.config/agent-box/broker`, mode 700; the socket is 600). The sign-in app is served on 127.0.0.1 only, and you publish it to your tailnet with Tailscale Serve. Never use Tailscale Funnel for it
+- A browser or device pairs with a one-time code that only a program on the machine can make. Each device gets its own random token, and the broker keeps only its hash. Pairing allows five wrong codes, then needs a new code
+- Logins sent from the app stay in the broker's memory only, unless the user ticks that the box should save them or asks for a new account. Then they go on stdin into the box's encrypted vault, and agents can use them on that site without asking. They never go to logs, notifications or the agent, and are zeroed when dropped. They are held for 5 minutes at most (a code for 2), and dropped once the password or code is typed
+- The broker types a value only through `box-type`, so the same site and field checks as `type-secret` apply. The site is the one the request named, and the app shows the page the broker itself saw in the box, not what the agent said
+- The app API needs a JSON body of at most 16 KB, a matching `Origin`, and a paired device's token. It serves only the app's own files. A program can pair for its own agents only: the broker then shows it, and lets it answer, no other agent's requests
+- A permission request carries the agent's description of a single action. The broker checks that a page on that host is open. The label and description come from the agent. The broker reports permission once and cannot enforce the agent's next action. Keep secrets out of the command line and agent label
+- The viewer has no password, so anyone who reaches port 6080 can use it. The gate on port 6071 passes on only a browser that a paired device let in, with a one-time ticket or code. The browser gets a random `HttpOnly; Secure; SameSite=Lax` cookie, and the broker keeps only its hash. Five wrong codes end a code. Unpairing the device ends the cookie and closes open views. A browser sends that cookie to every port of the host name, so don't publish anything you don't trust on the same name
+- Live view opens on the configured loopback port from the local app, or the same Tailscale host on port 8443 from a remote device. Confirming manual completion discards the form
+- Notifications go through Apple's or another browser's push service, encrypted, and never contain a value
+- It doesn't protect against a program running as you: such a program can create requests, and can read a password field in the box in the moment after it's filled. Anyone with a paired device can answer requests
 
 ## Security Updates
 

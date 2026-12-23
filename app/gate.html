@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#f4f5f8" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#111318" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="/.agent-box/icon-192.png">
+<link rel="stylesheet" href="/.agent-box/app.css">
+<script src="/.agent-box/gate.js" defer></script>
+<title>Live view</title>
+</head>
+<body>
+<div class="shell">
+<header><span class="brand">Agent Box</span></header>
+<main>
+<h1>Live view</h1>
+<p id="opening" role="status">Opening…</p>
+<div id="ask" hidden>
+<p class="subtle">This opens only for a paired device. On that device, open Agent Box, then Settings, and tap Get a code.</p>
+<form class="panel">
+<label for="code">Code</label>
+<input id="code" name="code" required autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false">
+<p id="problem" class="message error" role="status"></p>
+<button type="submit" class="primary">Open live view</button>
+</form>
+<p class="hint">This browser won’t ask again until that device is unpaired, or 30 days pass without a visit.</p>
+</div>
+</main>
+</div>
+</body>
+</html>

@@ -1,7 +1,8 @@
 #!/bin/bash
 # End-to-end check on a real box: start it, check the viewer needs its password,
 # drive Chromium with playwright-cli, type vault entries into the right page
-# (and refuse the wrong one), download and upload a file, check the time zone
+# (and refuse the wrong one), sign in through the login broker with a fake phone,
+# download and upload a file, check the time zone
 # and keep-awake, restart and check logins survived, then remove the box.
 #
 #   tests/smoke.sh            uses the container tool from setup (or the default)
@@ -39,6 +40,8 @@ cleanup() {
     container) container volume delete "$BOX_VOLUME" >/dev/null 2>&1 || true ;;
     *) "$RT" volume rm "$BOX_VOLUME" >/dev/null 2>&1 || true ;;
   esac
+  if [ -n "${BROKER_PID:-}" ]; then kill "$BROKER_PID" 2>/dev/null || true; fi
+  case "${BOX_BROKER_DIR:-}" in /tmp/abx.*) rm -rf "$BOX_BROKER_DIR" ;; esac
   rm -rf "${WORK:?}"
 }
 trap cleanup EXIT
@@ -137,6 +140,125 @@ pw click "$pass" >/dev/null
 got=$(result "() => { const f = document.querySelector('form input:not([placeholder=user])'); return f.type + ' ' + f.value.length }")
 [ "$got" = '"password 0"' ] || fail "expected an empty password field after the page showed it as text, got $got"
 "$BOX" secret rm "Smoke test" >/dev/null; "$BOX" secret rm "Other site" >/dev/null
+
+step "login: a fake phone answers, and the login lands in tab A once"
+# A broker of its own, on a free port with its own folder (short: socket paths max 104 bytes).
+BOX_BROKER_DIR=$(mktemp -d /tmp/abx.XXXXXX)
+BOX_BROKER_PORT=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+BOX_BROKER_VIEW_PORT=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+export BOX_BROKER_DIR BOX_BROKER_PORT BOX_BROKER_VIEW_PORT
+api="http://127.0.0.1:$BOX_BROKER_PORT"
+"$BOX" broker run >"$WORK/broker.log" 2>&1 &
+BROKER_PID=$!
+for _ in $(seq 50); do [ "$(curl -s -o /dev/null -w '%{http_code}' "$api/api/state")" = 401 ] && break; sleep 0.1; done
+code=$("$BOX" broker pair | sed -n 's/^Pairing code: \([A-Z0-9]*\) \([A-Z0-9]*\) .*/\1\2/p')
+[ -n "$code" ] || fail "broker pair printed no code"
+token=$(curl -sf -H 'Content-Type: application/json' -d "{\"code\": \"$code\", \"name\": \"Smoke phone\"}" "$api/api/pair" |
+  python3 -c 'import json, sys; print(json.load(sys.stdin)["token"])')
+phone() { curl -sf -H "Authorization: Bearer $token" -H 'Content-Type: application/json' "$@"; }
+step "permission alone needs no login, and the app receives the local viewer port"
+approval=(login example.com --ask "Create a free account" --as "Smoke test" --wait 0)
+rc=0; "$BOX" "${approval[@]}" >"$WORK/ask.out" 2>&1 || rc=$?
+[ "$rc" = 75 ] || fail "expected to wait for permission, got exit $rc"
+id=$(phone "$api/api/state" | python3 -c 'import json, sys; s = json.load(sys.stdin); assert s["localViewerPort"] == int(sys.argv[1]); r, = s["requests"]; assert r["kind"] == "approval" and r["note"] == "Create a free account"; print(r["id"])' "$BOX_VIEW_PORT")
+phone -d '{"allow":true}' "$api/api/requests/$id/answer" >/dev/null
+"$BOX" "${approval[@]}" | grep 'allowed.*once' >/dev/null || fail "approval did not reach the CLI"
+step "a paired device answers a login request"
+result "() => { const f = document.querySelector('[type=password]'); document.querySelector('input').value = ''; f.value = ''; f.form.onsubmit = () => false; return 'reset' }" >/dev/null
+"$BOX" login example.com --as "Smoke test" --wait 60 >"$WORK/login.out" 2>&1 &
+login_pid=$!
+id=""
+for _ in $(seq 50); do
+  id=$(phone "$api/api/state" | python3 -c 'import json, sys; r = json.load(sys.stdin)["requests"]; print(r[0]["id"] if r else "")')
+  [ -z "$id" ] || break; sleep 0.2
+done
+[ -n "$id" ] || fail "the phone never saw the request: $(cat "$WORK/login.out")"
+printf 'smoke-login-%s' "$RANDOM" > login-pw.txt
+phone -d "{\"username\": \"login@example.com\", \"password\": \"$(cat login-pw.txt)\"}" "$api/api/requests/$id/answer" >/dev/null
+rc=0; wait "$login_pid" || rc=$?
+[ "$rc" = 0 ] || fail "login exited $rc: $(cat "$WORK/login.out")"
+"$BOX" status | grep 'kept awake' >/dev/null || fail "the request didn't keep the box awake"
+pw click "$user" >/dev/null; "$BOX" login example.com --username
+pw click "$pass" >/dev/null; "$BOX" login example.com --password --no-enter
+got=$(result "() => document.querySelector('input').value + ' ' + (document.querySelector('[type=password]').value === '$(cat login-pw.txt)')")
+[ "$got" = '"login@example.com true"' ] || fail "login typed the wrong values: $got"
+result "() => { document.querySelector('[type=password]').value = ''; return 'emptied' }" >/dev/null
+rc=0; "$BOX" login example.com --password || rc=$?
+[ "$rc" = 7 ] || fail "a second --password exited $rc, not 7"
+if grep -F "$(cat login-pw.txt)" "$WORK/broker.log" "$WORK/login.out" >/dev/null; then fail "the password showed up in output"; fi
+
+step "a login the user keeps goes into the vault, and signs in next time without them"
+answer() {   # answer the one pending request with this JSON
+  id=$(phone "$api/api/state" | python3 -c 'import json, sys; r, = json.load(sys.stdin)["requests"]; print(r["id"])')
+  phone -d "$1" "$api/api/requests/$id/answer"
+}
+rc=0; "$BOX" login example.com --wait 0 >/dev/null 2>&1 || rc=$?
+[ "$rc" = 75 ] || fail "nothing is saved yet, so login should ask: exit $rc"
+printf "keep \\\"it\\\" & \$HOME '%s" "$RANDOM" > keep.txt   # characters a shell could trip over
+body() { python3 -c 'import json, sys; print(json.dumps({"username": sys.argv[1], "password": open(sys.argv[2]).read(), "save": True}))' "$1" "$2"; }
+answer "$(body first@example.com login-pw.txt)" | grep '"saved":true' >/dev/null || fail "the vault didn't take the login"
+"$BOX" login example.com --cancel >/dev/null
+rc=0; "$BOX" login example.com --again --wait 0 >/dev/null 2>&1 || rc=$?
+[ "$rc" = 75 ] || fail "--again should ask the user: exit $rc"
+answer "$(body kept@example.com keep.txt)" | grep '"saved":true' >/dev/null || fail "the vault didn't take the changed login"
+"$BOX" login example.com --cancel >/dev/null
+[ "$("$BOX" secret find example.com)" = '{"name": "example.com", "host": "example.com", "username": true, "totp": false}' ] || fail "secret find: $("$BOX" secret find example.com)"
+[ -z "$("$BOX" secret find example.org)" ] || fail "secret find listed another site's login"
+"$BOX" login example.com --wait 0 >"$WORK/saved.out" 2>&1 || fail "login asked although a login is saved"
+grep "the user isn't needed" "$WORK/saved.out" >/dev/null || fail "login didn't use the saved login: $(cat "$WORK/saved.out")"
+result "() => { document.querySelector('input').value = ''; return 'emptied' }" >/dev/null   # typing adds to what is there
+pw click "$user" >/dev/null; "$BOX" login example.com --username
+pw click "$pass" >/dev/null; "$BOX" login example.com --password --no-enter
+typed=$(result "() => btoa(document.querySelector('input').value + ' ' + document.querySelector('[type=password]').value)")
+[ "$typed" = "\"$(printf 'kept@example.com %s' "$(cat keep.txt)" | base64 | tr -d '\n')\"" ] || fail "the saved login was typed wrong"
+result "() => { document.querySelector('[type=password]').value = ''; return 'emptied' }" >/dev/null
+
+step "a new account gets a password from the box"
+rc=0; "$BOX" login example.com --again --new-account --for "Globex" --wait 0 >/dev/null 2>&1 || rc=$?
+[ "$rc" = 75 ] || fail "--new-account: exit $rc"
+answer '{"username": "new@example.com", "create": true}' | grep '"saved":true' >/dev/null || fail "the new password wasn't saved"
+"$BOX" secret list | grep -x "Globex (example.com)" >/dev/null || fail "the new account isn't in the vault"
+for n in 1 2; do   # the password, then the field that repeats it: once held, once from the vault
+  pw click "$pass" >/dev/null; "$BOX" login example.com --for Globex --password --no-enter
+  got=$(result "() => { const f = document.querySelector('[type=password]'); window.made = window.made || f.value; const ok = f.value.length + ' ' + (f.value === window.made); f.value = ''; return ok }")
+  [ "$got" = '"20 true"' ] || fail "new password, typing $n: $got"
+done
+"$BOX" secret rm "Globex (example.com)" >/dev/null; "$BOX" secret rm example.com >/dev/null
+
+step "a kept sign-in: noticed while it lasts and when it ends"
+export BOX_SESSIONS_FILE="$WORK/sessions.json"
+"$BOX" sessions keep https://example.com/ --as "Example" | grep 'keeping the sign-in' >/dev/null || fail "sessions keep"
+"$BOX" sessions check example.com | grep 'signed in' >/dev/null || fail "sessions check"
+"$BOX" sessions list --json | python3 -c 'import json, sys; s, = json.load(sys.stdin); assert s["state"] == "in" and s["name"] == "Example" and "seen" not in s'
+tabs=$(curl -sf "http://127.0.0.1:$BOX_CDP_PORT/json/list" | python3 -c 'import json, sys; print(sum(t["url"] == "https://example.com/" for t in json.load(sys.stdin)))')
+[ "$tabs" = 1 ] || fail "the check left its tab open"
+
+step "the gate shows the live view to a paired device only"
+gate="http://127.0.0.1:$BOX_BROKER_VIEW_PORT"
+http() { curl -s -o /dev/null -m 5 -w '%{http_code}' "$@" || true; }
+desktop() {   # opens the desktop's own connection with these cookies; 101 means it is open
+  http --http1.1 -H "Origin: $gate" -H "Cookie: $1" -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
+    -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: c21va2UtdGVzdC1zbW9rZQ==' -H 'Sec-WebSocket-Protocol: binary' "$gate/websockify"
+}
+[ "$(http "$gate/")" = 401 ] || fail "the gate let a stranger in"
+ticket=$(phone -d '{}' "$api/api/viewer" | python3 -c 'import json, sys; print(json.load(sys.stdin)["ticket"])')
+curl -sf -D "$WORK/gate.head" -o /dev/null -H 'Content-Type: application/json' -H "Origin: $gate" -d "{\"ticket\": \"$ticket\"}" "$gate/.agent-box/open"
+pass_cookie=$(sed -n 's/^[Ss]et-[Cc]ookie: \(__Host-abx_gate=[^;]*\).*/\1/p' "$WORK/gate.head")
+[ -n "$pass_cookie" ] || fail "the ticket gave no cookie"
+curl -sf -D "$WORK/view.head" -o /dev/null -H "Cookie: $pass_cookie" "$gate/" || fail "the viewer didn't open with the pass"
+view_cookie=$(sed -n 's/^[Ss]et-[Cc]ookie: \(abx_vnc=[^;]*\).*/\1/p' "$WORK/view.head")
+[ "$(desktop "$view_cookie")" = 401 ] || fail "the desktop opened without the pass"
+[ "$(desktop "$pass_cookie; $view_cookie")" = 101 ] || fail "the desktop didn't open with the pass"
+
+step "login refuses a site with no page (exit 5), and asks no one with no phone paired (exit 8)"
+rc=0; "$BOX" login nowhere.example || rc=$?
+[ "$rc" = 5 ] || fail "no page: exit $rc, not 5"
+"$BOX" broker unpair --all >/dev/null
+[ "$(http -H "Cookie: $pass_cookie" "$gate/")" = 401 ] || fail "unpairing didn't end the live view"
+rc=0; "$BOX" login example.com || rc=$?
+[ "$rc" = 8 ] || fail "no phone: exit $rc, not 8"
+kill "$BROKER_PID"; BROKER_PID=""
+"$BOX" hold 0 >/dev/null
 
 step "a download lands where agent-box files and get find it"
 result "() => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(['smoke download'])); a.download = 'smoke-download.txt'; document.body.append(a); a.click(); return 'clicked' }" >/dev/null

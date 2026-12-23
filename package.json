@@ -21,12 +21,23 @@
     "box-door.py",
     "chromium-seccomp.json",
     "agent-box-door.plist",
+    "box-broker.mjs",
+    "box-broker-push.mjs",
+    "box-broker-gate.mjs",
+    "box-sessions.mjs",
+    "box-vault-logins.py",
+    "agent-box-broker.plist",
+    "app/",
     "desktop/",
     "skills/"
   ],
   "scripts": {
     "lint": "shellcheck -S warning agent-box box-vault box-quit-browser entrypoint.sh tests/smoke.sh",
     "test": "tests/smoke.sh",
+    "test:broker": "node tests/broker-check.mjs",
+    "test:app": "node tests/app-check.mjs",
+    "test:gate": "node tests/gate-check.mjs",
+    "test:sessions": "node tests/sessions-check.mjs",
     "check:release-notes": "node scripts/check-release-notes.mjs",
     "prepare": "husky || true",
     "update:seccomp": "node scripts/update-seccomp.mjs"
