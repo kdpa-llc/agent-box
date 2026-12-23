@@ -2,6 +2,29 @@
 
 All notable changes to this project will be documented in this file. See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [1.6.0](https://github.com/kdpa-llc/agent-box/compare/v1.5.0...v1.6.0) (2026-12-23)
+
+### Features
+
+* **app:** add the phone sign-in app ([6d28a32](https://github.com/kdpa-llc/agent-box/commit/6d28a3247b6738517dfe3fbffde54bc02f251989))
+* **broker:** add the login broker and agent-box login ([484edea](https://github.com/kdpa-llc/agent-box/commit/484edea286b6177792fc49c067bb51ad7a0c9458))
+* **login:** ask for one-time permission on desktop or phone ([b7c2d35](https://github.com/kdpa-llc/agent-box/commit/b7c2d35180613d98919b309632559423d97f37ed))
+* **login:** sign in without the user when the box can ([d3ed64e](https://github.com/kdpa-llc/agent-box/commit/d3ed64e98d943533e86b69d1f4e7f373021ba5ad))
+* **viewer:** open the live view for paired devices only ([853dcd6](https://github.com/kdpa-llc/agent-box/commit/853dcd6dd37d1e3387d18d75233bcc8a056e5f91))
+
+### Bug Fixes
+
+* **app:** focus sign-in fields on desktops without a mouse ([f98fd52](https://github.com/kdpa-llc/agent-box/commit/f98fd524a3cb4d4aff1219b5c3d3cb868135aef0))
+* **app:** pairing code as printed, typed values that stay, focus taken once ([a898efb](https://github.com/kdpa-llc/agent-box/commit/a898efb5d950cbe74e3f02e8f8995fc4edbbf7b6))
+* **app:** put the form higher, and wire the app check into CI ([cdf6415](https://github.com/kdpa-llc/agent-box/commit/cdf6415e41cc398ba013e44f2b2d1509b77aa4e4))
+* **broker:** keep the typing command's words and a cancelled request as they are ([da03d39](https://github.com/kdpa-llc/agent-box/commit/da03d390bcc76aac8a4efcd131ae73c01f299c6a))
+* hand back an answered request to a late call, and keep a tapped card's target ([7368b5b](https://github.com/kdpa-llc/agent-box/commit/7368b5bfe0a80cfae43c20b6baa55b58d127bf94))
+
+### Documentation
+
+* **broker:** contract for the login broker and the phone app ([5d917b9](https://github.com/kdpa-llc/agent-box/commit/5d917b93afeaf4ac43d6b23d1e6c4e30db38c1a0))
+* **broker:** explain signing in from the phone ([ca2d6ae](https://github.com/kdpa-llc/agent-box/commit/ca2d6aebc382b8ff3cd0a309447218026e7bcc97))
+
 ## [1.5.0](https://github.com/kdpa-llc/agent-box/compare/v1.4.0...v1.5.0) (2026-12-01)
 
 ### Features
