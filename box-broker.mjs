@@ -8,7 +8,8 @@
 //   box-broker run                   the service: the phone app and /api/* on
 //                                    127.0.0.1:$BOX_BROKER_PORT, the agent API on
 //                                    $BOX_BROKER_DIR/agent.sock
-//   box-broker login <site> [...]    what `agent-box login` runs
+//   box-broker login <site> [...]    what `agent-box login` runs: a login saved in the box's
+//                                    vault first, and only then a request to the user
 //   box-broker status | pair | unpair <id>|--all | test | start | stop | url | doctor | ping
 //                                    what `agent-box broker`, `url` and `doctor` run
 import { createServer, request as httpRequest } from 'node:http';
@@ -43,18 +44,23 @@ const CDP = `http://127.0.0.1:${Math.trunc(number(env.BOX_CDP_PORT, 9222))}`;
 const HOLD_MS = number(env.BOX_BROKER_HOLD_SECONDS, 300) * 1000;
 const CODE_HOLD_MS = number(env.BOX_BROKER_CODE_HOLD_SECONDS, 120) * 1000;
 const REQUEST_MS = number(env.BOX_BROKER_REQUEST_MINUTES, 30) * 60_000;
+const SCREEN_MS = number(env.BOX_BROKER_SCREEN_SECONDS, 60) * 1000;   // how long a program's own screen counts as connected
 const PAIR_MS = number(env.BOX_BROKER_PAIR_MINUTES, 10) * 60_000;
 const APP_DIR = resolve(env.BOX_BROKER_APP_DIR || join(HERE, 'app'));
 const TYPE_CMD = env.BOX_BROKER_TYPE_CMD || join(HERE, 'agent-box');
 const BOX_CMD = env.BOX_BROKER_BOX_CMD || join(HERE, 'agent-box');   // `agent-box exec`, for the hold
+// The sites whose sign-in the box keeps (box-sessions.mjs), and how often each is looked at.
+const SESSIONS = env.BOX_SESSIONS_FILE || join(env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'agent-box', 'sessions.json');
+const KEEP_HOURS = number(env.BOX_SESSIONS_HOURS, 20);   // 0 switches it off
 const PUSH_HOSTS = (env.BOX_BROKER_PUSH_HOSTS || '').split(',').map(h => h.trim().toLowerCase()).filter(Boolean);
 const VERSION = (() => { try { return JSON.parse(readFileSync(join(HERE, 'package.json'), 'utf8')).version; } catch { return '0.0.0'; } })();
 
 const BODY_MAX = 16 * 1024;
 const VALUE_MAX = 1024;
+const LINK_MAX = 4096;
 const HISTORY_MAX = 200;
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-const KINDS = ['credentials', 'code', 'handoff', 'approval'];
+const KINDS = ['credentials', 'code', 'link', 'device', 'handoff', 'approval'];
 const OPEN = ['pending', 'ready'];
 
 const random = (n, alphabet = 'abcdefghijklmnopqrstuvwxyz0123456789') => Array.from({ length: n }, () => alphabet[randomInt(alphabet.length)]).join('');
@@ -153,7 +159,24 @@ function waitUntil(ready, ms, res) {
 
 // --- requests ----------------------------------------------------------------
 
+// Two agents can be at the same sign-in page for two companies. A request, and what was sent for
+// it, belongs to the one that asked: the same company or none, and not another agent's label.
+// An agent that gives no label is let through, because --as is easy to leave out.
+const sameAgent = (a, b) => !a || !b || a === b;
+const sameAsker = (r, agent, account) => sameAgent(r.agent, agent) && r.account === account;
+
+// A device paired with `agents` is the screen of a program that runs agents of its own. It sees,
+// and answers, only the requests whose label starts with that text. While it is connected it is
+// also the one that tells the user about them, so they don't hear of one request twice.
+const covers = (d, agent) => !d.agents || String(agent || '').startsWith(d.agents);
+const connected = d => Date.now() - (d.lastSeenAt || 0) < SCREEN_MS;
+const toTell = agent => {
+  const all = state.devices.filter(d => covers(d, agent)), own = all.filter(d => d.agents && connected(d));
+  return own.length ? own : all;
+};
+
 const publicRequest = r => ({ id: r.id, kind: r.kind, site: r.site, page: r.page, agent: r.agent, note: r.note,
+  account: r.account, newAccount: r.newAccount, create: r.create, saved: r.saved, show: r.show, openUrl: r.openUrl,
   viewerUrl: r.viewerUrl, status: r.status, createdAt: r.createdAt, expiresAt: r.expiresAt });
 
 function dropValues(r) {
@@ -220,6 +243,10 @@ function viewerUrlOk(value) {
   } catch { return false; }
 }
 
+const httpsUrl = value => {
+  try { const u = new URL(value); return u.protocol === 'https:' && !u.username && !u.password && u.hostname ? u : null; } catch { return null; }
+};
+
 async function boxPages() {
   let list;
   try {
@@ -232,7 +259,7 @@ async function boxPages() {
 }
 
 async function createRequest(body) {
-  if (!KINDS.includes(body.kind)) refuse(422, 'invalid', 'kind must be credentials, code, approval or handoff');
+  if (!KINDS.includes(body.kind)) refuse(422, 'invalid', 'kind must be credentials, code, link, device, approval or handoff');
   const kind = body.kind;
   const site = typeof body.site === 'string' ? normHost(body.site) : '';
   if (!validSite(site)) refuse(422, 'invalid', 'site must be a host name such as github.com');
@@ -240,6 +267,17 @@ async function createRequest(body) {
   const note = text(body.note, 200, 'note');
   if (kind === 'handoff' && !note) refuse(422, 'invalid', 'a handoff needs a note that says what to do');
   if (kind === 'approval' && !note) refuse(422, 'invalid', 'an approval needs a specific action');
+  if (kind === 'device' && !note) refuse(422, 'invalid', 'a device approval needs a note that says what to approve');
+  // Whose account it is, on a sign-in page that many companies share.
+  const account = text(body.account, 60, 'account');
+  const newAccount = kind === 'credentials' && body.newAccount === true;
+  // The number or short code the user matches or types on their own device. Not a secret.
+  const show = kind === 'device' ? text(body.show, 20, 'show') : null;
+  let openUrl = null;
+  if (kind === 'device' && body.openUrl) {
+    if (typeof body.openUrl !== 'string' || body.openUrl.length > 1000 || !httpsUrl(body.openUrl)) refuse(422, 'invalid', 'openUrl must be an https:// address');
+    openUrl = httpsUrl(body.openUrl).href;
+  }
   let viewerUrl = null;
   if (kind !== 'approval' && body.viewerUrl) {
     if (typeof body.viewerUrl !== 'string' || !viewerUrlOk(body.viewerUrl)) refuse(422, 'invalid', 'viewerUrl must be an https:// address or http://127.0.0.1');
@@ -250,14 +288,17 @@ async function createRequest(body) {
   const existing = () => {
     sweep();
     const mine = requests.filter(r => r.kind === kind && (kind === 'approval' || kind === 'handoff'
-      ? r.site === site && r.agent === agent && r.note === note : sameSite(r.site, site)));
+      ? r.site === site && r.agent === agent && r.note === note
+      : kind === 'device' ? r.site === site && r.note === note && r.show === show
+      : sameSite(r.site, site) && sameAsker(r, agent, account)));
     return mine.find(r => OPEN.includes(r.status)) ||
       mine.filter(r => !r.seen && (r.status === 'approved' ? Date.now() < r.expiresAt
         : ['denied', 'expired', 'done', 'handled'].includes(r.status))).at(-1);
   };
+  const noDevice = () => { if (!state.devices.some(d => covers(d, agent))) refuse(409, 'no_device', 'no device is paired'); };
   let found = existing();
   if (found) return [200, found];
-  if (!state.devices.length) refuse(409, 'no_device', 'no device is paired');
+  noDevice();
   const page = (await boxPages()).find(t => kind === 'approval'
     ? /^https?:\/\//i.test(t.url) && normHost(hostOf(t.url)) === site : sameSite(hostOf(t.url), site));
   if (!page) refuse(422, 'no_page', `no page in the box is on ${site}`);
@@ -265,14 +306,15 @@ async function createRequest(body) {
   // this one looked at the box. So check again before making one.
   found = existing();
   if (found) return [200, found];
-  if (!state.devices.length) refuse(409, 'no_device', 'no device is paired');
+  noDevice();
   const u = new URL(page.url);
   const now = Date.now();
   const r = { id: `r_${random(8)}`, kind, site, page: { title: String(page.title || '').slice(0, 200), url: (u.origin + u.pathname).slice(0, 500) },
-    agent, note, viewerUrl, status: 'pending', createdAt: now, expiresAt: now + REQUEST_MS, values: {} };
+    agent, note, account, newAccount, create: false, saved: false, show, openUrl,
+    viewerUrl, status: 'pending', createdAt: now, expiresAt: now + REQUEST_MS, values: {} };
   requests.push(r);
   changed();
-  pushAll(notice(r), (r.expiresAt - now) / 1000).catch(() => {});
+  pushAll(notice(r), (r.expiresAt - now) / 1000, toTell(agent)).catch(() => {});
   return [201, r];
 }
 
@@ -333,16 +375,19 @@ async function typeValue(body) {
   const site = typeof body.site === 'string' ? normHost(body.site) : '';
   if (!validSite(site)) refuse(422, 'invalid', 'site must be a host name such as github.com');
   const page = text(body.page, 200, 'page');
+  const account = text(body.account, 60, 'account');
+  const agent = text(body.agent, 60, 'agent');
   const kind = field === 'code' ? 'code' : 'credentials';
   const enter = field === 'username' ? false : body.enter !== false;
   const run = typingQueue.then(async () => {
     sweep();
-    const held = requests.filter(r => r.kind === kind && r.status === 'ready' && sameSite(r.site, site));
+    const there = requests.filter(r => r.kind === kind && r.status === 'ready' && sameSite(r.site, site));
+    const held = there.filter(r => sameAsker(r, agent, account));
     const r = held.find(x => x.site === site) || held.at(-1);
     const value = r?.values[field];
     if (!value || !value.length) {
       refuse(404, 'nothing_held', field === 'username' && r?.values.password ? 'the user sent no username, only a password'
-        : `no ${field} is held for ${site}`);
+        : `no ${field} is held for ${site}${there.length && !held.length ? ' under this name; give the same --for and --as as when you asked' : ''}`);
     }
     const args = ['type-stdin', '--kind', field === 'code' ? 'totp' : field, '--url', r.site];
     if (enter) args.push('--enter');
@@ -360,12 +405,81 @@ async function typeValue(body) {
   return run;
 }
 
+// --- the box's vault, and links ------------------------------------------------
+
+// Runs an agent-box command with a value on stdin. True when it worked. Its output is dropped.
+function runBox(args, value = null) {
+  return new Promise(done => {
+    const child = spawn(BOX_CMD, args, { stdio: ['pipe', 'ignore', 'ignore'] });
+    const timer = setTimeout(() => child.kill('SIGKILL'), 45_000);
+    child.stdin.on('error', () => {});
+    child.on('error', () => { clearTimeout(timer); done(false); });
+    child.on('close', code => { clearTimeout(timer); done(code === 0); });
+    if (value) { const copy = Buffer.from(value); child.stdin.end(copy, () => copy.fill(0)); } else child.stdin.end();
+  });
+}
+
+// The name a login gets in the vault: its site, and whose it is when many companies share the site.
+// KeePassXC reads a / in a name as a folder.
+const entryName = r => r.account ? `${r.account.replace(/[/\\]/g, ' ').replace(/^[-\s]+/, '')} (${r.site})` : r.site;
+// Username and password go on stdin, one line each, so neither is ever in a command line here.
+function saveLogin(r, username, password) {
+  if (/[\r\n]/.test(username) || password.includes(10) || password.includes(13)) return false;
+  const value = Buffer.concat([Buffer.from(`${username}\n`, 'utf8'), password, Buffer.from('\n')]);
+  return runBox(['secret', 'save', entryName(r), '--stdin', '--url', `https://${r.site}`], value).finally(() => value.fill(0));
+}
+
+// A password for a new account: 20 characters, with some of each kind that sites ask for,
+// none that forms tend to refuse and none that look alike. It starts with a letter.
+function newPassword() {
+  const kinds = ['abcdefghijkmnopqrstuvwxyz', 'ABCDEFGHJKLMNPQRSTUVWXYZ', '23456789', '!@#$%*-_?'];
+  const chars = kinds.flatMap(kind => [...random(3, kind)]);
+  while (chars.length < 19) chars.push(random(1, kinds.join('')));
+  for (let i = chars.length - 1; i > 0; i--) { const j = randomInt(i + 1); [chars[i], chars[j]] = [chars[j], chars[i]]; }
+  return Buffer.from(random(1, kinds[0]) + chars.join(''), 'utf8');
+}
+
+// Opens an emailed link in a new tab of the box. The agent hears that it is open, not what it says.
+async function openInBox(href) {
+  try {
+    const response = await fetch(`${CDP}/json/new?${encodeURIComponent(href)}`, { method: 'PUT', signal: AbortSignal.timeout(8000) });
+    return response.ok;
+  } catch { return false; }
+}
+
+// --- kept sign-ins --------------------------------------------------------------
+
+const readSessions = () => {
+  try { const list = JSON.parse(readFileSync(SESSIONS, 'utf8')).sites; return Array.isArray(list) ? list : []; } catch { return []; }
+};
+let keeping = false;
+// Visit each kept site about once a day, so a sign-in that lasts for as long as it is used
+// goes on, and one the site has ended shows before an agent needs it.
+async function keepSessions() {
+  if (keeping || !KEEP_HOURS) return;
+  const due = readSessions().some(s => Date.now() - (Date.parse(s.triedAt || s.checkedAt) || 0) >= KEEP_HOURS * 3_600_000);
+  if (!due) return;
+  keeping = true;
+  try {
+    await new Promise(done => {
+      const child = spawn(BOX_CMD, ['sessions', 'check', '--due', String(KEEP_HOURS), '--start'], { stdio: 'ignore' });
+      const timer = setTimeout(() => child.kill('SIGKILL'), 10 * 60_000);
+      child.on('error', () => { clearTimeout(timer); done(); });
+      child.on('close', () => { clearTimeout(timer); done(); });
+    });
+    changed();
+  } finally { keeping = false; }
+}
+
 // --- push ---------------------------------------------------------------------
 
 function notice(r) {
   const [title, body] = {
-    credentials: ['Sign-in request', `${r.agent || 'An agent'} wants to sign in to ${r.site}`],
+    credentials: r.newAccount ? ['New account', `${r.agent || 'An agent'} asks to create an account on ${r.site}`]
+      : ['Sign-in request', `${r.agent || 'An agent'} wants to sign in to ${r.site}`],
     code: ['Code needed', `${r.site} is asking for a code`],
+    link: ['Link needed', `${r.site} sent a link by email`],
+    device: ['Approve on your device', `${r.site}: ${r.note}`],
     approval: ['Permission requested', `Review the request for ${r.site}`],
     handoff: ['Your turn', `${r.site}: ${r.note}`],
   }[r.kind];
@@ -385,8 +499,8 @@ async function pushTo(device, { title, body, tag, path }, ttl) {
   return status;
 }
 
-function pushAll(message, ttl) {
-  return Promise.all(state.devices.filter(d => d.push).map(d => pushTo(d, message, ttl)));
+function pushAll(message, ttl, devices = state.devices) {
+  return Promise.all(devices.filter(d => d.push).map(d => pushTo(d, message, ttl)));
 }
 
 const TEST_NOTICE = { title: 'Agent Box', body: 'Notifications work.', tag: 'test', path: '/' };
@@ -479,7 +593,7 @@ const agentApi = handler(async (req, res) => {
   if (post && path === '/agent/type') return reply(res, 200, await typeValue(body));
   if (req.method === 'GET' && path === '/agent/status') {
     sweep();
-    return reply(res, 200, { version: VERSION, port: PORT, devices: state.devices.map(d => ({ id: d.id, name: d.name, push: !!d.push, lastSeenAt: d.lastSeenAt })),
+    return reply(res, 200, { version: VERSION, port: PORT, devices: state.devices.map(d => ({ id: d.id, name: d.name, agents: d.agents || null, push: !!d.push, lastSeenAt: d.lastSeenAt })),
       pending: requests.filter(r => r.status === 'pending').length });
   }
   if (post && path === '/agent/pair') {
@@ -565,18 +679,19 @@ function originOf(req) {
 }
 
 function phoneState(device) {
-  return { rev, version: VERSION, localViewerPort: VIEW_PORT, device: { id: device.id, name: device.name },
+  return { rev, version: VERSION, localViewerPort: VIEW_PORT, device: { id: device.id, name: device.name, agents: device.agents || null },
     push: { publicKey: publicKeyOf(state.vapid), subscribed: !!device.push },
-    requests: requests.filter(r => r.status === 'pending').sort((a, b) => a.createdAt - b.createdAt).map(publicRequest),
-    history: state.history.slice(0, 30) };
+    requests: requests.filter(r => r.status === 'pending' && covers(device, r.agent)).sort((a, b) => a.createdAt - b.createdAt).map(publicRequest),
+    sessions: readSessions().map(({ site, name, url, state: status, checkedAt, okAt }) => ({ site, name, url, state: status, checkedAt, okAt })),
+    history: state.history.filter(h => covers(device, h.agent)).slice(0, 30) };
 }
 
-function answer(r, body) {
-  const checked = (v, what, empty) => {
+async function answer(r, body) {
+  const checked = (v, what, empty, most = VALUE_MAX) => {
     if (v === undefined && empty) v = '';
     if (typeof v !== 'string') refuse(422, 'invalid', `${what} must be text`);
     if (!v && !empty) refuse(422, 'invalid', `${what} must not be empty`);
-    if (v.length > VALUE_MAX) refuse(422, 'invalid', `${what} is longer than ${VALUE_MAX} characters`);
+    if (v.length > most) refuse(422, 'invalid', `${what} is longer than ${most} characters`);
     return v;
   };
   // Every field is checked before any is copied, so a refused answer leaves no Buffer behind.
@@ -585,12 +700,33 @@ function answer(r, body) {
     if (body.allow !== true || Object.keys(body).length !== 1) refuse(422, 'invalid', 'choose Allow once or Deny');
     finish(r, 'approved');
   } else if (r.kind === 'credentials') {
-    const password = checked(body.password, 'password', false);
-    const username = checked(body.username, 'username', true);
-    r.values = { username: Buffer.from(username, 'utf8'), password: Buffer.from(password, 'utf8') };
+    const create = body.create === true;
+    const username = checked(body.username, 'username', !create);
+    let password;
+    if (create) {
+      if (body.password) refuse(422, 'invalid', 'a new account gets its password from the box; leave password out');
+      password = newPassword();
+    } else password = Buffer.from(checked(body.password, 'password', false), 'utf8');
+    if (create || body.save === true) {
+      // A made-up password must be in the vault before anyone uses it, or the account is lost.
+      r.answering = true;
+      try { r.saved = await saveLogin(r, username, password); } finally { r.answering = false; }
+      if (r.status !== 'pending') { password.fill(0); refuse(409, 'not_pending', `this request is ${r.status}`); }
+      if (create && !r.saved) { password.fill(0); refuse(502, 'not_saved', "the box's vault did not take the new password, so nothing was sent"); }
+    }
+    r.create = create;
+    r.values = { username: Buffer.from(username, 'utf8'), password };
     r.holdUntil = Date.now() + HOLD_MS;
     r.status = 'ready';
     changed();
+  } else if (r.kind === 'link') {
+    const link = httpsUrl(checked(body.link, 'link', false, LINK_MAX).trim());
+    if (!link) refuse(422, 'invalid', 'the link must be an https:// address');
+    r.answering = true;
+    let opened;
+    try { opened = await openInBox(link.href); } finally { r.answering = false; }
+    if (!opened) refuse(502, 'not_opened', "the box's browser did not open the link");
+    finish(r, 'done');
   } else if (r.kind === 'code') {
     r.values = { code: Buffer.from(checked(body.code, 'code', false), 'utf8') };
     r.holdUntil = Date.now() + CODE_HOLD_MS;
@@ -608,6 +744,7 @@ const phoneApi = handler(async (req, res) => {
   let m;
   if (post && path === '/api/pair') {
     const name = text(body.name, 40, 'name') || 'Device';
+    const agents = text(body.agents, 40, 'agents');
     const now = Date.now();
     if (pairing && pairing.tries >= 5) refuse(429, 'too_many_tries', 'too many wrong codes; make a new one with agent-box broker pair');
     const given = typeof body.code === 'string' ? body.code.replace(/\s+/g, '').toUpperCase() : '';
@@ -618,11 +755,11 @@ const phoneApi = handler(async (req, res) => {
     }
     pairing = null;
     const token = randomBytes(32).toString('base64url');
-    const device = { id: `d_${random(8)}`, name, tokenHash: sha256(token).toString('hex'), createdAt: now, lastSeenAt: now, push: null };
+    const device = { id: `d_${random(8)}`, name, tokenHash: sha256(token).toString('hex'), createdAt: now, lastSeenAt: now, push: null, ...(agents ? { agents } : {}) };
     state.devices.push(device);
     save();
     changed();
-    return reply(res, 200, { deviceId: device.id, token });
+    return reply(res, 200, { deviceId: device.id, token, agents });
   }
   const device = deviceFor(req);
   if (!device) refuse(401, 'unauthorized', 'pair this device first');
@@ -638,17 +775,18 @@ const phoneApi = handler(async (req, res) => {
     return reply(res, 200, phoneState(device));
   }
   if (post && (m = path.match(/^\/api\/requests\/(r_[a-z0-9]{8})\/(answer|deny|handled)$/))) {
-    const r = requests.find(x => x.id === m[1]);
+    const r = requests.find(x => x.id === m[1] && covers(device, x.agent));
     if (!r) refuse(404, 'not_found', 'no such request');
     if (r.status !== 'pending') refuse(409, 'not_pending', `this request is ${r.status}`);
+    if (r.answering) refuse(409, 'answering', 'this request is being answered');
     if (m[2] === 'deny') finish(r, 'denied');
     else if (m[2] === 'handled') {
-      if (!['credentials', 'code'].includes(r.kind) || Object.keys(body).length) {
-        refuse(422, 'invalid', 'only a sign-in or code can be finished in the viewer');
+      if (!['credentials', 'code', 'link'].includes(r.kind) || Object.keys(body).length) {
+        refuse(422, 'invalid', 'only a sign-in, a code or a link can be finished in the viewer');
       }
       finish(r, 'handled');
-    } else answer(r, body);
-    return reply(res, 200, { ok: true });
+    } else await answer(r, body);
+    return reply(res, 200, { ok: true, ...(r.kind === 'credentials' ? { saved: r.saved } : {}) });
   }
   if (post && path === '/api/push/subscribe') {
     const sub = body.subscription;
@@ -707,11 +845,14 @@ async function runService() {
   writeSync(fd, `${process.pid}\n`);
   closeSync(fd);
   const ticker = setInterval(sweep, 250);
+  const keeper = setInterval(() => void keepSessions(), 10 * 60_000);
+  setTimeout(() => void keepSessions(), number(env.BOX_SESSIONS_FIRST_SECONDS, 60) * 1000).unref();
   let stopping = false;
   const shutdown = async () => {
     if (stopping) return;
     stopping = true;
     clearInterval(ticker);
+    clearInterval(keeper);
     for (const r of requests) dropValues(r);
     for (const server of [agentServer, phoneServer]) { server.close(); server.closeAllConnections(); }
     // A typing under way has its value already. Let it end (at most 10 s), so it still
@@ -791,7 +932,8 @@ function holdBox(until) {
 }
 
 function parseLogin(argv) {
-  const o = { site: null, mode: 'credentials', as: env.AGENT_BOX_AS || null, wait: 100, enter: true, page: null, keyboard: false, note: null };
+  const o = { site: null, mode: 'credentials', as: env.AGENT_BOX_AS || null, wait: 100, enter: true, page: null, keyboard: false, note: null,
+    again: false, newAccount: false, account: null, entry: null, show: null, open: null };
   const modes = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i], value = () => { const v = argv[++i]; if (v === undefined) stop(2, `${a} needs a value`); return v; };
@@ -801,6 +943,15 @@ function parseLogin(argv) {
     else if (a === '--cancel') modes.push('cancel');
     else if (a === '--human') { modes.push('handoff'); o.note = value(); }
     else if (a === '--ask') { modes.push('approval'); o.note = value(); }
+    else if (a === '--device') { modes.push('device'); o.note = value(); }
+    else if (a === '--link') modes.push('link');
+    else if (a === '--new-account') o.newAccount = true;
+    else if (a === '--again') o.again = true;
+    else if (a === '--for') o.account = value();
+    else if (a === '--entry') o.entry = value();
+    else if (a === '--note') o.note = value();
+    else if (a === '--show') o.show = value();
+    else if (a === '--open') o.open = value();
     else if (a === '--as') o.as = value();
     else if (a === '--wait') o.wait = value();
     else if (a === '--no-enter') o.enter = false;
@@ -810,8 +961,12 @@ function parseLogin(argv) {
     else if (o.site === null) o.site = a;
     else stop(2, 'give one site, such as github.com');
   }
-  if (modes.length > 1) stop(2, 'use one of --username, --password, --code, --ask, --human and --cancel');
+  if (modes.length > 1) stop(2, 'use one of --username, --password, --code, --link, --device, --ask, --human and --cancel');
   if (modes.length) o.mode = modes[0];
+  if (o.newAccount && modes.length) stop(2, '--new-account goes with the site alone');
+  if ((o.show || o.open) && o.mode !== 'device') stop(2, '--show and --open go with --device');
+  if (o.account !== null && (!plain(o.account) || o.account.length > 60)) stop(2, '--for takes a name of 1 to 60 characters, with a letter or a digit');
+  if (o.account) o.account = o.account.replace(/[\u0000-\u001f\u007f]/g, ' ').trim();
   if (!o.site) stop(2, LOGIN_USAGE);
   o.site = siteFrom(o.site);
   if (!validSite(o.site)) stop(2, `"${o.site}" isn't a site; give its host name, such as github.com`);
@@ -823,18 +978,76 @@ function parseLogin(argv) {
   return o;
 }
 
-const LOGIN_USAGE = `usage: agent-box login <site> [--as <label>] [--wait <seconds>]
-       agent-box login <site> --username [--page <text>]
+const LOGIN_USAGE = `usage: agent-box login <site> [--for <company>] [--again] [--as <label>] [--wait <seconds>]
+       agent-box login <site> --new-account [--for <company>] [--note "<what to know first>"]
+       agent-box login <site> --username [--for <company> | --entry <name>] [--page <text>]
        agent-box login <site> --password [--no-enter] [--page <text>] [--keyboard]
-       agent-box login <site> --code [--no-enter] [--as <label>] [--wait <seconds>] [--page <text>]
+       agent-box login <site> --code [--again] [--no-enter] [--as <label>] [--wait <seconds>] [--page <text>]
+       agent-box login <site> --link [--as <label>] [--wait <seconds>]
+       agent-box login <site> --device "<what to approve>" [--show <number>] [--open <https address>]
        agent-box login <site> --ask "<one action>" [--as <label>] [--wait <seconds>]
        agent-box login <site> --human "<what to do>" [--as <label>] [--wait <seconds>]
        agent-box login <site> --cancel`;
 
+// --- logins saved in the box's vault ---
+
+const plain = value => String(value || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+// The company in an entry the broker saved for one: "Acme (login.example.com)". Null for any other name.
+const companyIn = entry => /^(.+) \([^()]+\)$/.exec(entry.name.split('/').pop())?.[1] ?? null;
+
+// The saved login to use on this site, or null. Only names and hosts come back from the box,
+// never a value. When it can't tell which one is meant, it says so instead of guessing.
+function savedLogin(o) {
+  const got = spawnSync(BOX_CMD, ['secret', 'find', o.site], { encoding: 'utf8', timeout: 40_000, stdio: ['ignore', 'pipe', 'ignore'] });
+  if (got.status !== 0) return null;
+  let list = [];
+  for (const line of got.stdout.split('\n')) { try { const e = JSON.parse(line); if (e?.name && sameSite(e.host, o.site)) list.push(e); } catch {} }
+  if (o.entry) {
+    const named = list.find(e => e.name === o.entry);
+    if (!named) stop(2, `no saved login for ${o.site} is called "${o.entry}"; agent-box secret find ${o.site} lists them`);
+    return named;
+  }
+  const exact = list.filter(e => normHost(e.host) === o.site);
+  if (exact.length) list = exact;
+  const names = entries => entries.map(e => `"${e.name}"`).join(', ');
+  if (o.account) {
+    // The whole name must match: "Arm" is not "Charm".
+    const own = list.filter(e => companyIn(e) !== null && plain(companyIn(e)) === plain(o.account));
+    if (own.length === 1) return own[0];
+    if (own.length) stop(4, `several saved logins for ${o.site} are for ${o.account}: ${names(own)}. Pick one with --entry <name>.`);
+    const unnamed = list.filter(e => companyIn(e) === null);
+    if (!unnamed.length) return null;
+    stop(4, `no saved login for ${o.site} says that it is for ${o.account}. There ${unnamed.length === 1 ? 'is' : 'are'} ${names(unnamed)}. If that is this company's account, pick it with --entry <name>. If not, ask the user: agent-box login ${o.site} --again --for "${o.account}"`);
+  }
+  // Saved for one company on a sign-in page that many share: another company's page must not get it.
+  const shared = list.filter(e => companyIn(e) !== null);
+  if (list.length === 1 && !shared.length) return list[0];
+  const own = list.find(e => e.name === o.site);
+  if (own) return own;
+  if (!list.length) return null;
+  stop(4, `${list.length === 1 ? 'the saved login' : 'the saved logins'} for ${o.site}: ${names(list)}. Say whose account this page wants with --for <company>, or pick one with --entry <name>.`);
+}
+
+async function typeSaved(o, saved, field) {
+  if (field === 'username' && !saved.username) stop(7, `the saved login for ${o.site} has no username. Ask the user: agent-box login ${o.site} --again`);
+  const enter = field !== 'username' && o.enter;
+  const args = ['type-secret', saved.name, ...(field === 'username' ? ['--username'] : field === 'code' ? ['--totp'] : []),
+    ...(field !== 'username' && !o.enter ? ['--no-enter'] : []), ...(o.page ? ['--page', o.page] : []), ...(o.keyboard ? ['--keyboard'] : [])];
+  const { exit, message } = await runTyping(args, Buffer.alloc(0), { field, site: o.site, enter });
+  (exit === 0 ? say : warn)(message);
+  if (exit === 0 && field === 'password' && !o.enter) say('submit the form before any snapshot (snapshots show password fields).');
+  if (exit === 0 && field === 'username') say(`next, click the password field and run: agent-box login ${o.site} --password${which(o)}`);
+  process.exit(exit);
+}
+const which = o => o.entry ? ` --entry "${o.entry}"` : o.account ? ` --for "${o.account}"` : '';
+
 // Ask for something and wait for the answer. Returns the request once it isn't pending.
 async function ask(o, kind) {
   const { status, data } = await agentCall('POST', '/agent/requests', { kind, site: o.site, agent: o.as,
-    note: o.note, viewerUrl: kind === 'approval' ? null : env.BOX_BROKER_VIEWER_URL || null });
+    note: o.note || (kind === 'credentials' && o.again ? 'The saved login did not work.' : null),
+    ...(o.account ? { account: o.account } : {}), ...(o.newAccount ? { newAccount: true } : {}),
+    ...(o.show ? { show: o.show } : {}), ...(o.open ? { openUrl: o.open } : {}),
+    viewerUrl: kind === 'approval' ? null : env.BOX_BROKER_VIEWER_URL || null });
   if (status >= 400) {
     if (data.error === 'no_device') stop(8, NO_DEVICE);
     if (data.error === 'already_used') stop(7, data.detail);
@@ -855,12 +1068,12 @@ async function ask(o, kind) {
 
 // Every way a request can end, as the agent hears it. Returns only for ready and done.
 function ended(o, r) {
-  const what = { credentials: 'sign-in', code: 'code', handoff: 'step', approval: 'action' }[r.kind];
+  const what = { credentials: r.newAccount ? 'new account' : 'sign-in', code: 'code', link: 'link', device: 'approval', handoff: 'step', approval: 'action' }[r.kind];
   if (r.status === 'pending') {
     stop(75, `the user hasn't answered yet; the request stays open ${minutes(r.expiresAt - Date.now())} more. Run the same command again to keep waiting.`);
   }
   if (r.status === 'denied') {
-    stop(6, `the user ${r.kind === 'handoff' ? "tapped Can't" : 'denied'} the ${what} for ${o.site}. Don't ask again; tell the user and ask how to go on.`);
+    stop(6, `the user ${['handoff', 'device'].includes(r.kind) ? "tapped Can't for" : 'denied'} the ${what} for ${o.site}. Don't ask again; tell the user and ask how to go on.`);
   }
   if (r.status === 'expired') stop(7, `nobody answered, so the ${what} request for ${o.site} expired. Run the same command to ask again, or sign in another way.`);
   if (r.status === 'cancelled') stop(7, `the ${what} request for ${o.site} was cancelled.`);
@@ -869,10 +1082,13 @@ function ended(o, r) {
 }
 
 async function type(o, field) {
-  const { status, data } = await agentCall('POST', '/agent/type', { site: o.site, field, enter: o.enter,
-    ...(o.page ? { page: o.page } : {}), ...(o.keyboard ? { keyboard: true } : {}) });
+  const { status, data } = await agentCall('POST', '/agent/type', { site: o.site, field, enter: o.enter, agent: o.as,
+    ...(o.account ? { account: o.account } : {}), ...(o.page ? { page: o.page } : {}), ...(o.keyboard ? { keyboard: true } : {}) });
   if (status === 404 && data.error === 'nothing_held') {
-    if (/no username/.test(data.detail || '')) stop(7, `the user sent no username for ${o.site}, only a password. Click the password field, then run: agent-box login ${o.site} --password`);
+    const saved = field !== 'code' && !/sent no username/.test(data.detail || '') && savedLogin(o);
+    if (saved) return typeSaved(o, saved, field);
+    if (/sent no username/.test(data.detail || '')) stop(7, `the user sent no username for ${o.site}, only a password. Click the password field, then run: agent-box login ${o.site} --password`);
+    if (/under this name/.test(data.detail || '')) stop(7, `${data.detail}.`);
     if (field === 'code') stop(7, `no code is held for ${o.site}. Run: agent-box login ${o.site} --code`);
     stop(7, `no login is held for ${o.site}: it was used, or it ran out. To ask again, run: agent-box login ${o.site}`);
   }
@@ -880,25 +1096,49 @@ async function type(o, field) {
   if (data.message) (data.exit === 0 ? say : warn)(data.message);
   if (data.exit === 0) {
     if (field === 'password' && !o.enter) say('submit the form before any snapshot (snapshots show password fields).');
-    if (field === 'username') say(`next, click the password field and run: agent-box login ${o.site} --password`);
+    if (field === 'username') say(`next, click the password field and run: agent-box login ${o.site} --password${which(o)}`);
   } else if ([3, 4, 5].includes(data.exit)) {
     warn(`the ${field} is still held${field === 'code' ? ' for 2 minutes' : ''}; fix that and run the same command again.`);
   }
   process.exit(data.exit);
 }
 
+// The open requests on this site that this agent may have made.
+const openFor = async o => ((await agentCall('GET', `/agent/requests?site=${encodeURIComponent(o.site)}`)).data.requests || []).filter(r => sameAgent(r.agent, o.as));
+
 async function login(argv) {
   const o = parseLogin(argv);
   if (o.mode === 'cancel') {
     checkSocketPath();
     if (!await running()) stop(0, `nothing to cancel for ${o.site}.`);
-    const open = (await agentCall('GET', `/agent/requests?site=${encodeURIComponent(o.site)}`)).data.requests || [];
+    // Only this agent's own, and with --for only that company's. Another agent may be waiting on the same page.
+    const open = (await openFor(o)).filter(r => !o.account || r.account === o.account);
     for (const r of open) await agentCall('POST', `/agent/requests/${r.id}/cancel`);
     stop(0, open.length ? `cancelled ${open.length} request${open.length === 1 ? '' : 's'} for ${o.site}; nothing is held for it now.` : `nothing to cancel for ${o.site}.`);
   }
-  await needBroker();
-  if (o.mode === 'username' || o.mode === 'password') return type(o, o.mode);
+  checkSocketPath();
+  const up = await running();
+  if (o.mode === 'username' || o.mode === 'password') {
+    if (!up) { const saved = savedLogin(o); if (saved) return typeSaved(o, saved, o.mode); }
+    await needBroker();
+    return type(o, o.mode);
+  }
   const kind = o.mode;
+  // The box's own vault comes before the user, unless they are already being asked, or the
+  // agent says the saved login didn't work.
+  if (['credentials', 'code'].includes(kind) && !o.again) {
+    const open = up ? (await openFor(o)).filter(r => r.kind === kind && r.account === o.account) : [];
+    const saved = !open.length && savedLogin(o);
+    if (saved && kind === 'code' && saved.totp) return typeSaved(o, saved, 'code');
+    if (saved && kind === 'credentials') {
+      say(`a login for ${o.site} is saved in the box's vault ("${saved.name}"); the user isn't needed.`);
+      if (o.newAccount) say('So there is already an account here. Sign in with it instead of creating one.');
+      say(`Click the username field and run: agent-box login ${o.site} --username${which(o)}, then click the password field and run: agent-box login ${o.site} --password${which(o)}`);
+      say(`If the site refuses it, ask the user: agent-box login ${o.site} --again${which(o)}`);
+      return;
+    }
+  }
+  await needBroker();
   const r = await ask(o, kind);
   ended(o, r);
   if (kind === 'approval') {
@@ -907,15 +1147,25 @@ async function login(argv) {
   }
   if (kind === 'code') return type(o, 'code');
   if (kind === 'handoff') stop(0, `the user tapped Done for ${o.site}. Carry on.`);
+  if (kind === 'device') stop(0, `the user approved it on their own device. Check the page on ${o.site}; give it a few seconds.`);
+  if (kind === 'link') stop(0, `the link that ${o.site} sent is open in a new tab of the box (agent-box tabs). Look at that tab, then at your own page, and close the one you don't need.`);
+  if (r.create) {
+    say(`the user wants a new account on ${o.site}. The box made its password and saved it in the vault, so it also signs in next time.`);
+    say(`Fill the rest of the form first. Then click the email field and run: agent-box login ${o.site} --username${which(o)}`);
+    say(`Last, click each password field, the repeat field too, and run: agent-box login ${o.site} --password --no-enter${which(o)}. Then press the button; no snapshot before that.`);
+    return;
+  }
+  if (r.newAccount) say('The user already has an account here. Sign in with it instead of creating one.');
   say(`the user sent the login for ${o.site}; it's held until used, for ${minutes(HOLD_MS)} at most.`);
-  say(`Click the username field and run: agent-box login ${o.site} --username, then click the password field and run: agent-box login ${o.site} --password`);
+  if (r.saved) say("It's also saved in the box's vault, so the next sign-in here needs nobody.");
+  say(`Click the username field and run: agent-box login ${o.site} --username${which(o)}, then click the password field and run: agent-box login ${o.site} --password${which(o)}`);
 }
 
 // --- for the user ---------------------------------------------------------------
 
 function pairingSteps(published) {
   return [
-    'No device is paired yet. Use a separate pairing code for each device.',
+    'None of your devices is paired yet. Use a separate pairing code for each device.',
     `  - On this computer, open ${localUrl} in your browser.`,
     ...(published ? [] : [`  - For a phone, first run ${serveCommand()}`]),
     `  - On your iPhone, open ${phoneUrl()} in Safari, tap Share, then Add to Home Screen, and open Agent Box from the Home Screen.`,
@@ -936,11 +1186,12 @@ async function status() {
   console.log(`agent-box broker: on, version ${s.version}`);
   console.log(`  this computer: ${localUrl}`);
   if (published) console.log(`  Tailscale: ${appUrl()}`);
-  if (!s.devices.length) { for (const line of pairingSteps(published)) console.log(`  ${line}`); return; }
-  if (!published) console.log(`  To reach it from your phone, run once: ${serveCommand()}`);
+  if (!s.devices.some(d => !d.agents)) for (const line of pairingSteps(published)) console.log(`  ${line}`);
+  else if (!published) console.log(`  To reach it from your phone, run once: ${serveCommand()}`);
   for (const d of s.devices) {
     const seen = d.lastSeenAt ? `, last seen ${minutes(Date.now() - d.lastSeenAt)} ago` : '';
-    console.log(`  device: ${d.name} (${d.id}), notifications ${d.push ? 'on' : 'off'}${seen}`);
+    console.log(d.agents ? `  program: ${d.name} (${d.id}), only for agents named "${d.agents}..."${seen}`
+      : `  device: ${d.name} (${d.id}), notifications ${d.push ? 'on' : 'off'}${seen}`);
   }
   if (s.pending) console.log(`  ${s.pending} request${s.pending === 1 ? '' : 's'} waiting for an answer`);
 }

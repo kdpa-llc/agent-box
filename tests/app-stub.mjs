@@ -22,7 +22,8 @@ export function makeStub() {
   }
   function change() { rev++; for (const wake of waiters) wake(); }
   function snapshot() { return { rev, version: '1.5.0', localViewerPort: 6680, device: { id: 'd_test', name: deviceName },
-    push: { publicKey: key.getPublicKey().toString('base64url'), subscribed }, requests, history: history.slice(0, 30) }; }
+    push: { publicKey: key.getPublicKey().toString('base64url'), subscribed }, requests, history: history.slice(0, 30),
+    sessions: [{ site: 'shop.example.com', name: 'Example shop', url: 'https://shop.example.com/me', state: 'out', checkedAt: new Date().toISOString(), okAt: null }] }; }
   function finish(request, status) {
     requests = requests.filter(r => r !== request);
     history.unshift({ id: request.id, kind: request.kind, site: request.site, agent: request.agent, status, at: Date.now() }); change();
@@ -84,9 +85,12 @@ export function makeStub() {
           if (fault) return error(fault, fault === 409 ? 'not_pending' : 'not_found');
           const request = requests.find(r => r.id === id);
           if (!request) return error(404, 'not_found');
-          const expected = action === 'deny' || request.kind === 'handoff' ? [] : request.kind === 'code' ? ['code'] : ['password', 'username'];
-          if (JSON.stringify(Object.keys(body).sort()) !== JSON.stringify(expected) || expected.some(k => typeof body[k] !== 'string' || body[k].length > 1024) ||
-            (action === 'answer' && request.kind !== 'handoff' && !(body.password || body.code))) return error(422, 'invalid');
+          const bare = ['handoff', 'device'].includes(request.kind);
+          const { save, create, ...values } = body;
+          const expected = action === 'deny' || bare ? [] : ['code', 'link'].includes(request.kind) ? [request.kind] : create ? ['username'] : ['password', 'username'];
+          if (JSON.stringify(Object.keys(values).sort()) !== JSON.stringify(expected) || expected.some(k => typeof body[k] !== 'string' || body[k].length > 4096) ||
+            [save, create].some(flag => flag !== undefined && (flag !== true || request.kind !== 'credentials')) ||
+            (action === 'answer' && !bare && !(body.password || body.code || body.link || create))) return error(422, 'invalid');
           seen.push({ id, action, body }); finish(request, action === 'deny' ? 'denied' : 'done'); return send(200, { ok: true });
         }
         if (req.method === 'POST' && url.pathname === '/api/unpair') { paired = false; return send(200, { ok: true }); }

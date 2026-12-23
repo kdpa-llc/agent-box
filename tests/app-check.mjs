@@ -116,7 +116,7 @@ try {
   checks.push('Pairing: wrong code, too many tries, the code typed as printed (with its space), stored token');
   const ids = await evaluate('[...document.querySelectorAll("article")].map(n=>n.id)'); assert.equal(ids.length, 3);
   const [credentials, code, handoff] = ids;
-  assert.deepEqual(await evaluate(`(()=>{const f=document.querySelector('#${credentials} form');return [...f.querySelectorAll('input')].map(n=>[n.autocomplete,n.getAttribute('autocapitalize'),n.getAttribute('autocorrect'),n.spellcheck,n.getAttribute('enterkeyhint')]);})()`),
+  assert.deepEqual(await evaluate(`(()=>{const f=document.querySelector('#${credentials} form');return [...f.querySelectorAll('input:not([type=checkbox])')].map(n=>[n.autocomplete,n.getAttribute('autocapitalize'),n.getAttribute('autocorrect'),n.spellcheck,n.getAttribute('enterkeyhint')]);})()`),
     [['username', 'none', 'off', false, 'next'], ['current-password', null, null, false, 'send']]);
   assert.deepEqual(await evaluate(`(()=>{const n=document.querySelector('#${code}-code');return [n.autocomplete,n.inputMode];})()`), ['one-time-code', 'numeric']);
   await click(`#${code} .reveal`); assert.equal(await evaluate(`document.querySelector('#${code}-code').inputMode`), 'text');
@@ -157,10 +157,42 @@ try {
   const footprint = await evaluate('JSON.stringify([Object.entries(localStorage),Object.entries(sessionStorage),location.href,history.state])');
   for (const value of values) assert.equal(footprint.includes(value), false);
   checks.push('Each Send body is exact; fields clear; typed values never reach storage or the address');
+  // Kinds that came with saved logins: keep it, make an account, approve on the device, send a link.
+  const sendCard = async ({ kind, ...extra }, act, body) => {
+    const count = (await control('seen')).length;
+    const r = (await control('add', { kind, extra })).request;
+    await until(() => evaluate(`!!document.getElementById('${r.id}')`), 'card ' + r.kind);
+    await act(r.id, await evaluate(`document.getElementById('${r.id}').innerText`));
+    await click(`#${r.id} .actions .primary`);
+    await until(async () => (await control('seen')).length > count, 'sent ' + r.kind);
+    assert.deepEqual((await control('seen')).at(-1).body, body);
+    await until(() => evaluate(`!document.getElementById('${r.id}')`), 'card leaves');
+  };
+  await sendCard({ kind: 'credentials', note: 'The saved login did not work.' }, async (id, words) => {
+    assert.ok(words.includes('The saved login did not work.') && words.includes('Save it in the box'));
+    await fill(`#${id}-username`, values[0]); await fill(`#${id}-password`, values[1]); await click(`#${id}-keep`);
+  }, { username: values[0], password: values[1], save: true });
+  await sendCard({ kind: 'credentials', newAccount: true, account: 'Globex' }, async (id, words) => {
+    assert.ok(/new account/i.test(words) && words.includes('Account: Globex'));
+    assert.ok(await evaluate(`document.querySelector('#${id}-password').hidden && document.querySelector('#${id} .actions .primary').disabled`));
+    await click(`#${id}-create`); await fill(`#${id}-password`, values[1]);
+    assert.ok(!(await evaluate(`document.querySelector('#${id}-password').hidden`)));
+    await click(`#${id}-create`); assert.equal(await evaluate(`document.querySelector('#${id}-password').value`), '');
+    await fill(`#${id}-username`, values[0]); await capture('new-account.png', '#' + id);
+  }, { username: values[0], create: true });
+  await sendCard({ kind: 'device', note: 'Tap Yes on your phone, then tap this number', show: '47', openUrl: 'https://accounts.example.org/device' }, async (id, words) => {
+    assert.ok(words.includes('47') && words.includes('Open accounts.example.org'));
+    assert.equal(await evaluate(`document.querySelector('#${id} .live').href`), 'https://accounts.example.org/device');
+    await capture('device.png', '#' + id);
+  }, {});
+  await sendCard({ kind: 'link' }, id => fill(`#${id}-link`, 'https://click.example.org/c?t=1'), { link: 'https://click.example.org/c?t=1' });
+  assert.ok((await text()).includes('Sign-ins the box keeps') && (await text()).includes('signed out'));
+  await control('forget-seen');
+  checks.push('A login can be kept, an account made for you, a number matched on your own device, and an emailed link sent');
   const arrived = (await control('add', { kind: 'credentials' })).request;
   await until(() => evaluate(`!!document.getElementById('${arrived.id}')`), 'long-poll arrival');
-  await click(`#${arrived.id} .deny`); await until(async () => (await control('seen')).length === 4, 'deny sent');
-  assert.deepEqual((await control('seen'))[3], { id: arrived.id, action: 'deny', body: {} });
+  await click(`#${arrived.id} .deny`); await until(async () => (await control('seen')).length === 1, 'deny sent');
+  assert.deepEqual((await control('seen'))[0], { id: arrived.id, action: 'deny', body: {} });
   await has('Nothing waiting.');
   const expiring = (await control('add', { kind: 'code' })).request;
   await until(() => evaluate(`!!document.getElementById('${expiring.id}')`), 'expiry card');

@@ -22,6 +22,9 @@ const TYPED_LOG = join(TMP, 'typed.log');
 const EXIT_FILE = join(TMP, 'type-exit');
 const OUT_FILE = join(TMP, 'type-out');
 const DELAY_FILE = join(TMP, 'type-delay');
+const VAULT_FILE = join(TMP, 'vault');         // what `secret find` answers
+const SAVE_EXIT_FILE = join(TMP, 'save-exit');
+const SESSIONS_FILE = join(TMP, 'sessions.json');
 const SOCK = join(DIR, 'agent.sock');
 
 // The test's values. None may show up anywhere but the stand-in's stdin.
@@ -45,7 +48,14 @@ process.stdin.on('data', c => chunks.push(c));
 process.stdin.on('end', () => {
   const input = Buffer.concat(chunks);
   appendFileSync(${JSON.stringify(TYPED_LOG)}, JSON.stringify({ args, bytes: input.length, sha: createHash('sha256').update(input).digest('hex') }) + '\\n');
-  if (args[0] === 'exec') process.exit(0);
+  if (args[0] === 'exec' || args[0] === 'sessions') process.exit(0);
+  if (args[0] === 'secret') {
+    try { if (args[1] === 'find') process.stdout.write(readFileSync(${JSON.stringify(VAULT_FILE)}, 'utf8')); } catch {}
+    let code = 0;
+    try { if (args[1] === 'save') code = Number(readFileSync(${JSON.stringify(SAVE_EXIT_FILE)}, 'utf8')); } catch {}
+    process.exitCode = code;
+    return;
+  }
   let code = 0;
   try { code = Number(readFileSync(${JSON.stringify(EXIT_FILE)}, 'utf8')); } catch {}
   let said = code === 0 ? 'box-type: typed it into stand-in' : 'box-type: no page has that field focused; nothing typed.';
@@ -57,6 +67,9 @@ process.stdin.on('end', () => {
 `, { mode: 0o755 });
 const typed = () => existsSync(TYPED_LOG) ? readFileSync(TYPED_LOG, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) : [];
 const typings = () => typed().filter(t => t.args[0] === 'type-stdin');
+const saves = () => typed().filter(t => t.args[0] === 'secret' && t.args[1] === 'save');
+const fromVault = () => typed().filter(t => t.args[0] === 'type-secret');
+const vaultHas = (...list) => writeFileSync(VAULT_FILE, list.map(e => JSON.stringify({ username: true, totp: false, ...e }) + '\n').join(''));
 const holds = () => typed().filter(t => t.args[0] === 'exec');
 const typeExit = code => writeFileSync(EXIT_FILE, String(code));
 const typeSays = words => words === null ? rmSync(OUT_FILE, { force: true }) : writeFileSync(OUT_FILE, words);
@@ -67,8 +80,13 @@ typeExit(0);
 let pages = [];
 let cdpDown = false;
 const cdpWaits = [];   // how long each next look at the box takes, in ms
+const opened = [];     // addresses the broker opened in new tabs
 const cdp = createServer((req, res) => {
   if (cdpDown) return req.socket.destroy();
+  if (req.method === 'PUT' && req.url.startsWith('/json/new?')) {
+    opened.push(decodeURIComponent(req.url.slice('/json/new?'.length)));
+    return res.writeHead(200, { 'content-type': 'application/json' }).end('{}');
+  }
   if (req.url !== '/json/list') return res.writeHead(404).end();
   const list = JSON.stringify(pages);
   setTimeout(() => res.writeHead(200, { 'content-type': 'application/json' }).end(list), cdpWaits.shift() || 0);
@@ -101,7 +119,7 @@ const PORT = await freePort();
 const ORIGIN = `http://127.0.0.1:${PORT}`;
 const ENV = { ...process.env, BOX_BROKER_DIR: DIR, BOX_BROKER_PORT: String(PORT), BOX_CDP_PORT: String(cdp.address().port),
   BOX_BROKER_TYPE_CMD: STANDIN, BOX_BROKER_BOX_CMD: STANDIN, BOX_BROKER_APP_DIR: APP, BOX_BROKER_PUSH_HOSTS: '127.0.0.1',
-  BOX_VIEW_PORT: '6680', BOX_BROKER_APP_URL: '', BOX_BROKER_VIEWER_URL: '', AGENT_BOX_AS: '' };
+  BOX_SESSIONS_FILE: SESSIONS_FILE, BOX_VIEW_PORT: '6680', BOX_BROKER_APP_URL: '', BOX_BROKER_VIEWER_URL: '', AGENT_BOX_AS: '' };
 
 // --- talking to the broker ------------------------------------------------------
 
@@ -308,11 +326,11 @@ try {
 
   p = await phone('GET', '/api/state', { token: PHONE });
   assert.equal(p.status, 200);
-  assert.deepEqual(Object.keys(p.data).sort(), ['device', 'history', 'localViewerPort', 'push', 'requests', 'rev', 'version']);
+  assert.deepEqual(Object.keys(p.data).sort(), ['device', 'history', 'localViewerPort', 'push', 'requests', 'rev', 'sessions', 'version']);
   assert.equal(p.data.localViewerPort, 6680);
   r = await client(['status'], { BOX_BROKER_APP_URL: 'https://mac.example.ts.net:8444/' });
   assert.ok(r.out.includes(ORIGIN) && r.out.includes('https://mac.example.ts.net:8444/'));
-  assert.deepEqual(p.data.device, { id: PHONE_ID, name: 'iPhone' });
+  assert.deepEqual(p.data.device, { id: PHONE_ID, name: 'iPhone', agents: null });
   assert.equal(p.data.push.subscribed, false);
   const PUBLIC_KEY = p.data.push.publicKey;
   assert.equal(Buffer.from(PUBLIC_KEY, 'base64url').length, 65);
@@ -373,7 +391,7 @@ try {
   let req = a.data.request;
   assert.match(req.id, /^r_[a-z0-9]{8}$/);
   assert.deepEqual({ ...req, id: 0, createdAt: 0, expiresAt: 0 }, { id: 0, kind: 'credentials', site: 'github.com', page: { title: 'Sign in to GitHub', url: 'https://github.com/login' },
-    agent: 'Tester', note: null, viewerUrl: null, status: 'pending', createdAt: 0, expiresAt: 0 });
+    agent: 'Tester', note: null, account: null, newAccount: false, create: false, saved: false, show: null, openUrl: null, viewerUrl: null, status: 'pending', createdAt: 0, expiresAt: 0 });
   assert.equal(req.expiresAt - req.createdAt, 30 * 60_000);
   p = await phoneWait;
   assert.ok(p.data.rev > before);
@@ -409,7 +427,7 @@ try {
   const started = Date.now();
   await sleep(300);
   p = await answer(PHONE, req.id, { username: USER, password: PASS });
-  assert.deepEqual([p.status, p.data], [200, { ok: true }]);
+  assert.deepEqual([p.status, p.data], [200, { ok: true, saved: false }]);
   a = await agentWait;
   assert.equal(a.data.request.status, 'ready');
   assert.ok(Date.now() - started < 3000);
@@ -626,6 +644,216 @@ try {
   assert.match(r.out, /cancelled 1 request/);
   checks.push('login exit codes: 0 ready or typed, 2 usage, 3 kept for a retry, 5 no page, 6 denied, 7 nothing held, 75 still waiting');
 
+  // --- the vault comes before the user --------------------------------------------
+  const openNow = async () => (await agent('GET', '/agent/requests?site=github.com')).data.requests;
+  vaultHas({ name: 'GitHub login', host: 'github.com' });
+  count = pushes.length;
+  r = await client(['login', 'github.com']);
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /saved in the box's vault \("GitHub login"\); the user isn't needed/);
+  assert.deepEqual([(await openNow()).length, pushes.length], [0, count]);
+  r = await client(['login', 'github.com', '--username']);
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(fromVault().at(-1).args, ['type-secret', 'GitHub login', '--username']);
+  assert.match(r.out, /next, click the password field/);
+  r = await client(['login', 'github.com', '--password', '--no-enter', '--page', 'Sign in']);
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(fromVault().at(-1).args, ['type-secret', 'GitHub login', '--no-enter', '--page', 'Sign in']);
+  typeExit(5);
+  r = await client(['login', 'github.com', '--password']);
+  assert.equal(r.code, 5, r.out);
+  assert.match(r.out, /another site/);
+  typeExit(0);
+  r = await client(['login', 'github.com', '--new-account']);
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /already an account/);
+  assert.equal(pushes.length, count);
+  // A code: from the saved login when it can make one, else from the user.
+  vaultHas({ name: 'GitHub login', host: 'github.com', totp: true });
+  r = await client(['login', 'github.com', '--code']);
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(fromVault().at(-1).args, ['type-secret', 'GitHub login', '--totp']);
+  assert.equal((await client(['login', 'github.com', '--code', '--again', '--wait', '0'])).code, 75);
+  assert.deepEqual((await openNow()).map(x => x.kind), ['code']);
+  await client(['login', 'github.com', '--cancel']);
+  // --again asks the user, and says why. A request that is open wins over the vault.
+  r = await client(['login', 'github.com', '--again', '--wait', '0']);
+  assert.equal(r.code, 75, r.out);
+  req = (await openNow())[0];
+  assert.deepEqual([req.kind, req.note, req.newAccount], ['credentials', 'The saved login did not work.', false]);
+  assert.equal((await client(['login', 'github.com', '--wait', '0'])).code, 75);
+  // The answer can be kept: both values go to the vault on stdin, before the agent hears of them.
+  p = await answer(PHONE, req.id, { username: USER, password: PASS, save: true });
+  assert.deepEqual([p.status, p.data], [200, { ok: true, saved: true }]);
+  last = saves().at(-1);
+  assert.deepEqual(last.args, ['secret', 'save', 'github.com', '--stdin', '--url', 'https://github.com']);
+  assert.equal(last.sha, sha(`${USER}\n${PASS}\n`));
+  r = await client(['login', 'github.com']);
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /also saved in the box's vault/);
+  const vaultTypings = fromVault().length;
+  assert.equal((await client(['login', 'github.com', '--password'])).code, 0);
+  assert.equal(typings().at(-1).sha, sha(PASS));
+  assert.equal(fromVault().length, vaultTypings, 'a login the user just sent is typed before the saved one');
+  // A vault that refuses doesn't stop a sign-in the user sent.
+  writeFileSync(SAVE_EXIT_FILE, '1');
+  await client(['login', 'github.com', '--again', '--wait', '0']);
+  p = await answer(PHONE, (await openNow())[0].id, { username: USER, password: PASS, save: true });
+  assert.deepEqual([p.status, p.data], [200, { ok: true, saved: false }]);
+  await client(['login', 'github.com', '--cancel']);
+  checks.push('A saved login is used without a request, also for codes and for the repeat field; --again asks the user; an answer can be saved');
+
+  // A sign-in page that companies share: never one company's login on another's page.
+  vaultHas({ name: 'Acme (github.com)', host: 'github.com' }, { name: 'Wrong site', host: 'evil.example' });
+  count = pushes.length;
+  r = await client(['login', 'github.com']);
+  assert.equal(r.code, 4, r.out);
+  assert.match(r.out, /"Acme \(github\.com\)".*--for <company>/);
+  assert.ok(!r.out.includes('Wrong site'));
+  r = await client(['login', 'github.com', '--for', 'ACME, Inc'.slice(0, 4)]);
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /--password --for "ACME"/);
+  assert.equal((await client(['login', 'github.com', '--entry', 'Nope'])).code, 2);
+  assert.equal(pushes.length, count);
+  r = await client(['login', 'github.com', '--for', 'Globex/West', '--new-account', '--note', 'Says it keeps data for 2 years', '--wait', '0']);
+  assert.equal(r.code, 75, r.out);
+  req = (await openNow())[0];
+  assert.deepEqual([req.account, req.newAccount, req.note], ['Globex/West', true, 'Says it keeps data for 2 years']);
+  assert.equal(decrypt((await nextPush(count + 1)).body, keys).notification.title, 'New account');
+  // The box makes the password, and saves it before anyone can use it.
+  assert.equal((await answer(PHONE, req.id, { username: '', create: true })).status, 422);
+  assert.equal((await answer(PHONE, req.id, { username: USER, password: PASS, create: true })).status, 422);
+  p = await answer(PHONE, req.id, { username: USER, create: true });
+  assert.deepEqual([p.status, p.data.error], [502, 'not_saved']);
+  assert.equal((await openNow())[0].status, 'pending');
+  writeFileSync(SAVE_EXIT_FILE, '0');
+  p = await answer(PHONE, req.id, { username: USER, create: true });
+  assert.deepEqual([p.status, p.data], [200, { ok: true, saved: true }]);
+  assert.deepEqual(saves().at(-1).args, ['secret', 'save', 'Globex West (github.com)', '--stdin', '--url', 'https://github.com']);
+  assert.equal(saves().at(-1).bytes, Buffer.byteLength(USER) + 1 + 20 + 1);
+  r = await client(['login', 'github.com', '--for', 'Globex/West', '--new-account']);
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /The box made its password and saved it/);
+  assert.equal((await typeIt('github.com', 'password', { account: 'Acme' })).status, 404, 'held for another company');
+  assert.equal((await typeIt('github.com', 'password', { account: 'Globex/West', enter: false })).data.exit, 0);
+  assert.equal(typings().at(-1).bytes, 20);
+  const firstMade = typings().at(-1).sha;
+  await client(['login', 'github.com', '--again', '--new-account', '--wait', '0']);
+  await answer(PHONE, (await openNow())[0].id, { username: USER, create: true });
+  await typeIt('github.com', 'password');
+  assert.notEqual(typings().at(-1).sha, firstMade);
+  // Part of a company's name is not the company, and a name with no letters fits nothing.
+  vaultHas({ name: 'Charm Health (github.com)', host: 'github.com' });
+  r = await client(['login', 'github.com', '--for', 'Arm', '--wait', '0']);
+  assert.equal(r.code, 75, r.out);
+  assert.ok(!r.out.includes('Charm'), r.out);
+  await client(['login', 'github.com', '--for', 'Arm', '--cancel']);
+  assert.equal((await client(['login', 'github.com', '--for', '!!'])).code, 2);
+  vaultHas({ name: 'Arm (github.com)', host: 'github.com' }, { name: 'work/ARM. (github.com)', host: 'github.com' });
+  r = await client(['login', 'github.com', '--for', 'Arm']);
+  assert.equal(r.code, 4, r.out);
+  assert.match(r.out, /several saved logins/);
+  vaultHas({ name: 'My GitHub', host: 'github.com' });
+  r = await client(['login', 'github.com', '--for', 'Arm']);
+  assert.equal(r.code, 4, r.out);
+  assert.match(r.out, /"My GitHub".*--entry <name>/);
+  assert.equal((await client(['login', 'github.com', '--entry', 'My GitHub'])).code, 0);
+  vaultHas();
+  checks.push('On a shared sign-in page the company decides which login; a new account gets a password from the box, saved before it is used');
+
+  // --- two agents at one sign-in page ------------------------------------------------
+  const one = ['login', 'github.com', '--for', 'Acme', '--as', 'Pass 1'], two = ['login', 'github.com', '--as', 'Pass 2'];
+  assert.equal((await client([...one, '--wait', '0'])).code, 75);
+  assert.equal((await client([...two, '--wait', '0'])).code, 75);
+  assert.deepEqual((await openNow()).map(x => [x.agent, x.account]), [['Pass 1', 'Acme'], ['Pass 2', null]]);
+  assert.equal((await answer(PHONE, (await openNow())[0].id, { username: USER, password: PASS })).status, 200);
+  // The login was sent for the first one. The second does not get it, and giving up ends only its own request.
+  r = await client([...two, '--password']);
+  assert.equal(r.code, 7, r.out);
+  assert.match(r.out, /same --for and --as as when you asked/);
+  assert.equal((await typeIt('github.com', 'password', { agent: 'Pass 2', account: 'Acme' })).status, 404);
+  assert.match((await client([...two, '--cancel'])).out, /cancelled 1 request /);
+  assert.deepEqual((await openNow()).map(x => x.agent), ['Pass 1']);
+  r = await client([...one, '--password']);
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(await openNow(), []);
+  // A refusal the first agent never heard does not answer the next one.
+  assert.equal((await client([...one, '--wait', '0'])).code, 75);
+  await phone('POST', `/api/requests/${(await openNow())[0].id}/deny`, { token: PHONE, body: {} });
+  assert.equal((await client(['login', 'github.com', '--for', 'Acme', '--as', 'Pass 3', '--wait', '0'])).code, 75);
+  assert.equal((await client([...one, '--wait', '0'])).code, 6);
+  await client(['login', 'github.com', '--for', 'Acme', '--as', 'Pass 3', '--cancel']);
+  assert.deepEqual(await openNow(), []);
+  checks.push('Two agents at one sign-in page keep their own requests, logins, refusals and cancels');
+
+  // --- a program that is the screen for its own agents ----------------------------------
+  code = (await agent('POST', '/agent/pair')).data.code;
+  assert.equal((await phone('POST', '/api/pair', { body: { code, name: 'Shop app', agents: 'x'.repeat(41) } })).status, 422);
+  p = await phone('POST', '/api/pair', { body: { code, name: 'Shop app', agents: 'Shop: ' } });
+  assert.deepEqual([p.status, p.data.agents], [200, 'Shop:']);
+  const APP = p.data.token, APP_ID = p.data.deviceId;
+  const shown = async token => (await phone('GET', '/api/state', { token })).data.requests.map(x => x.agent);
+  count = pushes.length;
+  const own = ['login', 'github.com', '--as', 'Shop: order 1', '--wait', '0'], other = ['login', 'github.com', '--as', 'Claude', '--wait', '0'];
+  assert.equal((await client(own)).code, 75);
+  assert.equal((await client(other)).code, 75);
+  assert.deepEqual(await shown(APP), ['Shop: order 1']);
+  assert.deepEqual(await shown(PHONE), ['Shop: order 1', 'Claude'], 'the user still sees every request');
+  await nextPush(count + 1);
+  await sleep(150);
+  assert.equal(pushes.length, count + 1, 'the connected program tells the user about its own');
+  const [ours, theirs] = await openNow();
+  for (const action of ['answer', 'deny', 'handled']) assert.equal((await phone('POST', `/api/requests/${theirs.id}/${action}`, { token: APP, body: {} })).status, 404);
+  assert.equal((await phone('POST', `/api/requests/${ours.id}/deny`, { token: APP, body: {} })).status, 200);
+  await client([...other.slice(0, 4), '--cancel']);
+  p = await phone('GET', '/api/state', { token: APP });
+  assert.ok(p.data.history.length && p.data.history.every(h => h.agent.startsWith('Shop:')));
+  assert.equal(p.data.device.agents, 'Shop:');
+  r = await client(['status']);
+  assert.match(r.out, /program: Shop app \(d_[a-z0-9]+\), only for agents named "Shop:\.\.\."/);
+  assert.deepEqual((await agent('POST', '/agent/unpair', { deviceId: APP_ID })).data, { removed: 1 });
+  await client(own);   // hears the refusal
+  checks.push('A program paired for its own agents sees and answers only their requests, and tells the user about them while it is connected');
+
+  // --- the user's own device, and an emailed link ------------------------------------
+  count = pushes.length;
+  const onDevice = ['login', 'github.com', '--device', 'Tap Yes on your phone, then tap 47', '--show', '47', '--open', 'https://github.com/login/device', '--wait', '0'];
+  assert.equal((await client(onDevice)).code, 75);
+  req = (await openNow())[0];
+  assert.deepEqual([req.kind, req.note, req.show, req.openUrl], ['device', 'Tap Yes on your phone, then tap 47', '47', 'https://github.com/login/device']);
+  assert.equal(decrypt((await nextPush(count + 1)).body, keys).notification.title, 'Approve on your device');
+  // The number changed on the page: a new request, not the old one.
+  assert.equal((await client(onDevice.map(x => x === '47' ? '52' : x))).code, 75);
+  assert.deepEqual((await openNow()).map(x => x.show), ['47', '52']);
+  for (const x of await openNow()) await answer(PHONE, x.id, {});
+  r = await client(onDevice);
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /approved it on their own device/);
+  assert.equal((await ask('device', 'github.com')).status, 422);
+  assert.equal((await ask('device', 'github.com', { note: 'x', openUrl: 'http://github.com/' })).status, 422);
+  assert.equal((await client(['login', 'github.com', '--show', '47'])).code, 2);
+
+  const LINK = `https://click.mail.example/confirm?token=${CODE}`;
+  assert.equal((await client(['login', 'github.com', '--link', '--wait', '0'])).code, 75);
+  req = (await openNow())[0];
+  assert.equal(req.kind, 'link');
+  for (const link of ['', 'http://github.com/x', 'javascript:alert(1)', 'https://user:pw@github.com/', 'x'.repeat(5000)]) {
+    assert.equal((await answer(PHONE, req.id, { link })).status, 422, link.slice(0, 30));
+  }
+  assert.deepEqual(opened, []);
+  assert.equal((await answer(PHONE, req.id, { link: LINK })).status, 200);
+  assert.deepEqual(opened, [LINK]);
+  r = await client(['login', 'github.com', '--link']);
+  assert.equal(r.code, 0, r.out);
+  assert.ok(!r.out.includes('click.mail'));
+  checks.push('A prompt on the user\'s own device shows its number and address; an emailed link must be https and opens in a new tab');
+
+  // Kept sign-ins reach the app with their dates, not with what was seen on the page.
+  writeFileSync(SESSIONS_FILE, JSON.stringify({ sites: [{ site: 'github.com', name: 'GitHub', url: 'https://github.com/settings', state: 'in',
+    checkedAt: '2026-01-01T00:00:00Z', okAt: '2026-01-01T00:00:00Z', triedAt: new Date().toISOString(), seen: { at: 'x' } }] }));
+  assert.deepEqual((await phone('GET', '/api/state', { token: PHONE })).data.sessions, [{ site: 'github.com', name: 'GitHub', url: 'https://github.com/settings',
+    state: 'in', checkedAt: '2026-01-01T00:00:00Z', okAt: '2026-01-01T00:00:00Z' }]);
+
   // Only the same action, agent and host may retrieve an approval, and only once.
   const note = 'Create a free account';
   const askAction = ['login', 'github.com', '--ask', note, '--as', 'A', '--wait', '0'];
@@ -698,12 +926,34 @@ try {
   r = await client(['login', 'github.com']);
   assert.equal(r.code, 8, r.out);
   assert.match(r.out, /no device is paired/);
+  // A program's own screen is no help to another agent. When the program is away, the phone is told.
+  code = (await agent('POST', '/agent/pair')).data.code;
+  p = await phone('POST', '/api/pair', { body: { code, name: 'Shop app', agents: 'Shop:' } });
+  assert.deepEqual([(await ask('credentials', 'github.com', { agent: 'Claude' })).data.error, (await ask('credentials', 'github.com')).data.error], ['no_device', 'no_device']);
+  assert.equal((await ask('credentials', 'github.com', { agent: 'Shop: order 2' })).status, 201);
+  assert.match((await client(['status'])).out, /None of your devices is paired yet[^]*program: Shop app/);
+  assert.deepEqual((await agent('POST', '/agent/unpair', { all: true })).data, { removed: 1 });
   await stopBroker(broker);
   broker = null;
   assert.equal(existsSync(SOCK), false);
   r = await client(['login', 'github.com']);
   assert.equal(r.code, 8, r.out);
   checks.push('No phone paired: 409 no_device, and login exits 8, with the broker on or off');
+
+  // A program that has not called for a while is away, so the user's phone gets the notification.
+  broker = await startBroker({ BOX_BROKER_SCREEN_SECONDS: '0.3' });
+  code = (await agent('POST', '/agent/pair')).data.code;
+  p = await phone('POST', '/api/pair', { body: { code, name: 'iPhone' } });
+  assert.equal((await phone('POST', '/api/push/subscribe', { token: p.data.token, body: { subscription: subscription(keys, `${PUSH}/away`) } })).status, 200);
+  code = (await agent('POST', '/agent/pair')).data.code;
+  await phone('POST', '/api/pair', { body: { code, name: 'Shop app', agents: 'Shop:' } });
+  await sleep(400);
+  count = pushes.length;
+  await ask('credentials', 'github.com', { agent: 'Shop: order 3' });
+  assert.equal((await nextPush(count + 1))?.path, '/away');
+  await agent('POST', '/agent/unpair', { all: true });
+  await stopBroker(broker);
+  checks.push('A program that is away leaves the telling to the user\'s devices, and is no device for another agent');
 
   // --- short times ------------------------------------------------------------------------
   broker = await startBroker({ BOX_BROKER_HOLD_SECONDS: '1', BOX_BROKER_CODE_HOLD_SECONDS: '1', BOX_BROKER_REQUEST_MINUTES: '0.02', BOX_BROKER_PAIR_MINUTES: '0.02' });
@@ -757,6 +1007,22 @@ try {
   checks.push('A hold ends on time even during a typing: a typing that lands ends it done, a failed one leaves it unused');
   await stopBroker(broker);
   broker = null;
+
+  // --- kept sign-ins are visited when they are due -----------------------------------
+  const visits = () => typed().filter(t => t.args[0] === 'sessions');
+  const oneSite = triedAt => writeFileSync(SESSIONS_FILE, JSON.stringify({ sites: [{ site: 'github.com', url: 'https://github.com/settings', state: 'in', triedAt }] }));
+  oneSite(new Date().toISOString());
+  broker = await startBroker({ BOX_SESSIONS_FIRST_SECONDS: '0.1' });
+  await sleep(500);
+  assert.equal(visits().length, 0);
+  await stopBroker(broker);
+  oneSite(new Date(Date.now() - 21 * 3_600_000).toISOString());
+  broker = await startBroker({ BOX_SESSIONS_FIRST_SECONDS: '0.1' });
+  await sleep(500);
+  assert.deepEqual(visits().map(v => v.args), [['sessions', 'check', '--due', '20', '--start']]);
+  await stopBroker(broker);
+  broker = null;
+  checks.push('Kept sign-ins are shown in the state, and visited only when the last visit is 20 hours old');
 
   // --- login starts the broker when a phone is paired -------------------------------------
   r = await client(['login', 'github.com', '--wait', '0']);

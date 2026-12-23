@@ -159,15 +159,18 @@ Open the Tailscale address from `agent-box broker status`. On iPhone use Safari,
 ### Answer a request
 
 - `agent-box login example.com --ask "Create a free account"` offers **Allow once** and **Deny**. Allow once tells the agent it can take the action shown. The broker sends no login details and takes no action on the site.
-- `agent-box login example.com` asks for a username and password. Search your password manager for the site on the card. On a computer, Enter moves from username to password, then sends the form. The broker keeps the values in memory for up to five minutes and drops them once it types the password.
+- `agent-box login example.com` first looks for a login saved in the box and uses it without asking you. Otherwise it asks for a username and password. Search your password manager for the site on the card. On a computer, Enter moves from username to password, then sends the form. The broker keeps the values in memory for up to five minutes and drops them once it types the password.
 - `--code` asks for a code and holds it for up to two minutes. With either form, **Open live view** lets you finish in the box. Return to the card and choose **I finished in live view**. This discards the form without sending it. **Back to form** lets you keep editing.
+- `--device` tells you what to approve on your phone, with the number to match. `--link` asks for a link the site emailed, and opens it in the box. `--new-account` asks before the agent creates an account. The box makes the password and saves it.
 - `--human` asks you to handle a step such as a CAPTCHA in the viewer. Return to the app and tap **Done** when you finish.
 
 A request keeps the box awake while it waits, up to 30 minutes. The app shows the [desktop layout](docs/app/requests-desktop.png) on wide screens and [one column](docs/app/permission.png) on a phone.
 
 To remove a device, find its ID with `agent-box broker status` and run `agent-box broker unpair <id>`. To disable requests, run `agent-box broker unpair --all` and `agent-box broker off`. If any device stays paired, the next login request can start the service again.
 
-See [the broker contract](docs/broker.md) for request types, commands and exit codes.
+A program that runs its own agents can pair too, as the screen for those agents only. It never sees another agent's requests, and it takes over telling you about its own.
+
+See [the broker contract](docs/broker.md) for request types, commands and exit codes, and for pairing a program.
 
 ## 🔐 Passwords
 
@@ -213,6 +216,8 @@ See [the broker contract](docs/broker.md) for request types, commands and exit c
 | `desktop/`                            | Taskbar, KeePassXC and KasmVNC settings                               |
 | `chromium-seccomp.json`               | Lets Chromium keep its sandbox under Docker and Podman; regenerate it with `npm run update:seccomp` |
 | `box-door.py`, `agent-box-door.plist` | The optional front door on macOS (`agent-box door on`)                |
+| `box-sessions.mjs`                    | The sign-ins the box keeps (`agent-box sessions`)                       |
+| `box-vault-logins.py`                 | Finds and saves logins in the vault; runs inside the box                |
 | `box-broker.mjs`, `box-broker-push.mjs` | The login broker and its client (`agent-box login`, `agent-box broker`), and its Web Push |
 | `agent-box-broker.plist`              | The broker's login service on macOS (`agent-box broker on`)          |
 | `app/`                                | The sign-in app the broker serves                                       |
@@ -244,7 +249,9 @@ See [the broker contract](docs/broker.md) for request types, commands and exit c
 | `agent-box door on\|off`                                         | (macOS) Always-on helper so the viewer address starts the box           |
 | `agent-box secret list\|save\|rm\|open`                          | Manage the vault; `open` shows the password manager on the box's screen |
 | `agent-box type-secret <name> [--username\|--totp] [--no-enter] [--page <text>]` | Type a vault entry into the field an agent clicked, on the entry's site |
-| `agent-box login <site> [--username\|--password\|--code\|--ask "<one action>"\|--human "<what to do>"\|--cancel]` | Ask paired devices for permission, a login, a code or a manual step |
+| `agent-box login <site> [--username\|--password\|--code\|--link\|--device "<what to approve>"\|--new-account\|--again\|--ask "<one action>"\|--human "<what to do>"\|--cancel]` | Use a saved login, or ask paired devices for a login, a code, a link, an approval or a manual step |
+| `agent-box sessions list\|keep <address>\|check\|drop <site>` | Sign-ins to keep alive: the box visits them about once a day |
+| `agent-box secret find <site>`                               | Which saved logins fit a site; names only                    |
 | `agent-box broker on\|off\|status\|pair\|unpair\|test`         | The login broker: start or stop it, pair a device, send a test notification |
 | `agent-box pick "<what to do>" --page <text> [--click]` | Ask a fast decision model which element on that page does it, and click it when the model is sure. Optional and paid per call (see below) |
 | `agent-box setup [--runtime T] [--skills-dir D]... [--no-skills]` | Install tools, image and agent skill                                   |
@@ -304,7 +311,8 @@ Measured on an Apple silicon Mac.
 - The login broker listens on 127.0.0.1 only, and Tailscale Serve publishes its app to your tailnet. Each browser or device pairs with a code that only a program on the machine can make, and gets its own token.
 - Any program running as you can ask for a login through the broker, and can read a password field in the box in the moment after it's filled. The app shows the page the broker itself saw, so check the site before you send. The broker types only on that site, and empties the field about 3 seconds after a password.
 - Anyone holding a paired device can answer requests. If you lose one, run `agent-box broker unpair --all`.
-- Logins sent from the app stay in the broker's memory only, are used once, and never go to disk, logs, notifications or the agent.
+- Logins sent from the app stay in the broker's memory only and are used once, unless you tick that the box should save them. Then they go into its encrypted vault. They never go to logs, notifications or the agent.
+- Agents use a saved login without asking you, on its own site only. Save the ones you are fine with, and remove one with `agent-box secret rm <name>`.
 
 - `pick` is off until you save a key. When on, it sends the page outline described under "Fast element picks" to OpenRouter, TypeSafe or OpenAI.
 
@@ -354,6 +362,7 @@ Found a bug 🐛, have an idea ✨, or want to improve the docs? Contributions a
 npm install      # dev tools and the commit-message hook
 npm run lint     # shellcheck
 npm run test:broker   # the login broker, with stand-ins; no box needed
+npm run test:sessions # kept sign-ins, with a stand-in site and a local Chrome
 npm test         # end-to-end smoke test on a real box
 ```
 

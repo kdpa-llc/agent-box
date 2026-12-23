@@ -67,40 +67,61 @@ agent-box pick "Reject all cookies" --page example.com --click   # and click it,
 - **Downloads** go to the box's Downloads folder and survive restarts. `agent-box files` lists them, newest first; `agent-box get <name> [folder]` copies one to this machine, and `agent-box get --latest` copies the newest. Treat downloaded files as untrusted.
 - **Uploads**: click the page's file input, then `playwright-cli -s=<session> upload /absolute/path/on/this/machine`. The file goes from this machine into the page.
 
-## Sign-ins that need the user
+## Sign-ins
 
-The box has no passkeys or security keys. A passkey's QR code doesn't work either, because the phone has to be near the computer over Bluetooth. So if you ask the user to open the viewer and type a password, they often reach a passkey screen they can't get past. Prefer a sign-in the user approves on their own phone, where their passkeys are. Before you ask for anything, open the sign-in page and check which methods it offers.
+Sign in without the user first. Ask them only for what is left, in the way that costs them least, and hand over the live screen last. Open the page before you ask for anything: often the box is still signed in.
 
-Work down this list:
+**Without the user**
 
-1. **Skip the website.** If the tool has a command line with a web or device login, use that instead of the box. The command prints a link or code. The user opens it on their phone and approves with their passkey, and the waiting command gets the session. Examples are `gh auth login --web`, whose code is entered at github.com/login/device and lasts 15 minutes, and `npm login --auth-type=web`. `npm publish` and `npm trust` (trusted publishing) then ask for another approval link in the same way. Run the command in a pseudo-terminal (`script -q /dev/null <command>` on macOS, `script -q -c '<command>' /dev/null` on Linux) and keep it running until the approval lands. Without a pseudo-terminal, npm hides the link and exits. Much of what a website's settings do can also be done with its CLI or API, such as `gh secret set` or `gh api`.
-2. **Use a sign-in the box already has.** If the box is signed in to GitHub or Google, pick "Continue with GitHub" or "Sign in with Google".
-3. **Let the site ask the phone.** Past a passkey prompt, pick "Try another way" or "Use another method". Then choose an option that sends a prompt to the phone, such as GitHub Mobile, Google's "Tap Yes" or an authenticator app, or a code by email or text. Ask for the code with `agent-box login <site> --code`. If the site needs a password first, use a saved login or ask through the [sign-in app](#sign-in-app). Keep passwords and codes out of chat.
-4. **A token made on the phone.** Name the exact page, the permissions and a short expiry. Collect the token through the private secret prompt (see Passwords), use it, and tell the user to revoke it when you're done.
-5. **The viewer, last.** Hand over the viewer only for what a link can't do, such as a CAPTCHA, a payment, or a step the user wants to do themselves. Run `agent-box login <site> --human "<what to do>"`: the user's paired device gets a notification with a button to the live view, and the command exits 0 when they tap Done. If it exits 8, give the address from `agent-box url` instead, say what's on the screen and what to do there, and continue once they say they're done. Hold the box awake while you wait.
+1. **The session the box has.** Open the page you need. `agent-box sessions` lists the sign-ins the box keeps. If the site offers "Continue with Google" or "Continue with GitHub" and the box is signed in there, use that.
+2. **A command line instead of the website.** Many tools sign in with a link or code (`gh auth login --web`, `npm login --auth-type=web`), and much of what a website's settings do can be done with a CLI or API, such as `gh secret set`. The user approves the link on their own device (step 4).
+3. **A login saved in the box.** Run `agent-box login <site>`. When the vault has one, it says so at once and asks nobody. Then type it with `--username` and `--password`, and a 2FA code with `--code`. On a sign-in page that several companies share, such as `login.example.com`, say whose account you want with `--for <company>`.
+
+**With the user, on their own device**
+
+4. **An approval they give on their device.** Past a passkey prompt, pick "Try another way" and choose what sends a prompt to their phone: Google's "Tap Yes", GitHub Mobile, Microsoft Authenticator, or a device code page. Then run `agent-box login <site> --device "Tap Yes in the Google prompt" --show 47`. `--show` is the number or code to match, `--open <https address>` the page they must open. If the number changes, run it again with the new one.
+5. **A login or code they send from their screen.** `agent-box login <site>` asks for a username and password when none is saved. Use `--again` when the saved one was refused, `--code` for a code sent by email or text, and `--link` when the site emailed a link to press. The command types the value, or opens the link, without showing it to you.
+6. **A new account.** When the site wants an account and none is saved, run `agent-box login <site> --new-account --for <company>`. Add `--note` with anything they should know first, such as how long the site keeps their data. If they agree, the box makes a password, saves it and types it for you. Without their yes, don't create an account.
+7. **A token made on the phone.** Name the exact page, the permissions and a short expiry. Collect it through the private secret prompt (see Passwords), use it, and tell the user to revoke it when you're done.
+
+**The live screen, last**
+
+8. Hand over the viewer only for what nothing above can do: a CAPTCHA, a payment, a passkey the site won't let you skip. Run `agent-box login <site> --human "<what to do>"`. They get a notification with a button to the live view, and the command exits 0 when they tap Done. If it exits 8, give the address from `agent-box url` instead, say what's on the screen and what to do there. The box has no passkeys of its own, and a passkey's QR code doesn't work, because the phone has to be near the computer over Bluetooth.
+
+**Make the sign-in last**
+
+- Tick "Keep me signed in", "Remember this device" or "Don't ask again on this computer" before you submit. The box is the user's own machine. Leave it unticked if they asked you to.
+- After a sign-in worth keeping, run `agent-box sessions keep <address of a page only a signed-in user sees> --as "<name>"`. The box visits that page about once a day, so the session lasts as long as the site allows, and it notices when the site has ended it. `agent-box sessions check <site>` looks now: exit 0 signed in, 1 signed out.
+- Don't sign out, and don't clear cookies.
 
 Send each link or code the moment it appears, and say when it expires. npm's links last about 5 minutes. If one expires unused, don't keep making new ones. Ask the user to reply when they can approve right away, and make a fresh one then. After two missed links, move to the next step in the list.
 
-## Sign-in app
+## agent-box login
 
-Use `agent-box login` to ask on the user's computer or phone before sending them to the viewer. Keep the sign-in tab open and wait. The user can switch to live view from the request. Leave the page alone while they work.
+`agent-box login` uses a login saved in the box's vault, and otherwise asks on the user's computer or phone. Keep the sign-in tab open while you wait. The user can switch to live view from the request. Leave the page alone while they work.
 
 For a decision such as creating a free account, use `--ask` with one specific action and a short agent label. Include no secrets. A successful response covers that action once. Check the page and act only if the context still matches. This command neither creates the account nor supplies a password. If the broker is unavailable, ask for the decision directly.
 
 ```sh
 agent-box login example.com --ask "Create a free account" --as "Setup"
-agent-box login github.com --as "Claude"        # ask for a username and password; waits
+agent-box login github.com --as "Claude"        # the saved login, or ask for one and wait
 agent-box login github.com --username           # click the username field first; types it
 agent-box login github.com --password           # click the password field first; types it, presses Enter
-agent-box login github.com --code               # ask for a code, wait, and type it into the focused field
+agent-box login github.com --again              # the site refused the saved login: ask the user
+agent-box login github.com --code               # type the saved login's code, or ask for one and type it
+agent-box login github.com --link               # ask for the link the site emailed; opens it in a new tab
+agent-box login github.com --device "Approve in GitHub Mobile" --show 47
+agent-box login shop.example.com --new-account --for Example
 agent-box login github.com --human "Solve the CAPTCHA, then tap Done"
 agent-box login github.com --cancel             # you no longer need it
 ```
 
 - Open the sign-in page in the box first. The app shows the page the box has open, so the user can check it. `<site>` is the site's host, like `github.com`.
-- Click the field before each typing command, as with `type-secret`. On a two-step form, type the username, press Continue, then click the password field.
+- When you ask with `--for` or `--as`, give the same ones with `--username`, `--password`, `--code` and `--cancel`. They keep your request apart from another agent's at the same page.
+- Click the field before each typing command, as with `type-secret`. Typing adds to what is in the field, so empty one that isn't blank first. On a two-step form, type the username, press Continue, then click the password field.
 - The values are held for 5 minutes and dropped once the password is typed. A code is held for 2 minutes, and dropped once typed.
 - A request waits for the user for 30 minutes and keeps the box awake meanwhile. One call waits up to 100 seconds (`--wait`, at most 300).
+- On a sign-up form, fill everything else first. Then type the password with `--password --no-enter` into each password field, the repeat field too, and press the form's button.
 - `--no-enter` types without pressing Enter. Then submit the form before any snapshot, because the password field isn't emptied for you.
 
 What the exit code tells you:
@@ -110,11 +131,11 @@ What the exit code tells you:
 | 0    | Done                                    | Run the next command it prints                                                        |
 | 2    | Wrong usage                             | Fix the command                                                                       |
 | 3    | No focused field of the right kind      | Click the field, then run it again; the value is still held                           |
-| 4    | More than one page has that field focused | Add `--page <part of the address>`                                                  |
+| 4    | More than one page has that field focused, or several saved logins fit | Do what it says: add `--page <part of the address>`, `--for <company>` or `--entry <name>` |
 | 5    | No page on that site, or the box is off | Run `agent-box up`, open the sign-in page, then run it again                          |
 | 6    | The user denied it                      | Stop, and ask the user in chat what they want                                         |
 | 7    | It expired, was cancelled, or was used  | Ask again only if the user still wants it                                             |
-| 8    | No device is paired, or no broker        | Use the other ways in [Sign-ins that need the user](#sign-ins-that-need-the-user)     |
+| 8    | No device is paired, or no broker        | Use the other ways in [Sign-ins](#sign-ins)                                           |
 | 9    | The user finished in live view          | Check the page and continue from there. Skip typing and do not ask again.              |
 | 75   | Still waiting for the user              | Run the same command again; it picks up the same request                              |
 
@@ -124,7 +145,7 @@ Don't run `agent-box broker` commands to set it up or pair a device yourself: th
 
 The box has its own password manager, KeePassXC, with one encrypted vault inside the box. Never put a password in a command, a file you write, `playwright-cli fill`, or the chat.
 
-- **Use a saved entry.** `agent-box secret list` shows entry names. Click the field, then:
+- **Use a saved entry.** `agent-box login <site>` finds the right one by its address. To name one yourself, `agent-box secret list` shows entry names, and `agent-box secret find <site>` the ones for a site. Click the field, then:
   ```sh
   agent-box type-secret "GitHub test" --username   # types the username
   agent-box type-secret "GitHub test"              # types the password and presses Enter
@@ -142,5 +163,5 @@ The box has its own password manager, KeePassXC, with one encrypted vault inside
 
 - The box is shared. Don't run `agent-box down`, `off`, `build`, `uninstall` or `broker` unless the user asks; the box stops by itself after 20 minutes idle.
 - Close only the tabs you opened, close them as soon as you are done, and end any hold you set.
-- The vault is for test or low-risk accounts the user chose to store. Don't open its files or read entries in other ways than `type-secret`.
+- The vault holds the accounts the user chose to store, and the new ones the box made a password for. Don't open its files or read entries in other ways than `type-secret`.
 - If something about the box itself fails, `agent-box doctor` says what and how to fix it.

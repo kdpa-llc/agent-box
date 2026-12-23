@@ -186,6 +186,52 @@ rc=0; "$BOX" login example.com --password || rc=$?
 [ "$rc" = 7 ] || fail "a second --password exited $rc, not 7"
 if grep -F "$(cat login-pw.txt)" "$WORK/broker.log" "$WORK/login.out" >/dev/null; then fail "the password showed up in output"; fi
 
+step "a login the user keeps goes into the vault, and signs in next time without them"
+answer() {   # answer the one pending request with this JSON
+  id=$(phone "$api/api/state" | python3 -c 'import json, sys; r, = json.load(sys.stdin)["requests"]; print(r["id"])')
+  phone -d "$1" "$api/api/requests/$id/answer"
+}
+rc=0; "$BOX" login example.com --wait 0 >/dev/null 2>&1 || rc=$?
+[ "$rc" = 75 ] || fail "nothing is saved yet, so login should ask: exit $rc"
+printf "keep \\\"it\\\" & \$HOME '%s" "$RANDOM" > keep.txt   # characters a shell could trip over
+body() { python3 -c 'import json, sys; print(json.dumps({"username": sys.argv[1], "password": open(sys.argv[2]).read(), "save": True}))' "$1" "$2"; }
+answer "$(body first@example.com login-pw.txt)" | grep '"saved":true' >/dev/null || fail "the vault didn't take the login"
+"$BOX" login example.com --cancel >/dev/null
+rc=0; "$BOX" login example.com --again --wait 0 >/dev/null 2>&1 || rc=$?
+[ "$rc" = 75 ] || fail "--again should ask the user: exit $rc"
+answer "$(body kept@example.com keep.txt)" | grep '"saved":true' >/dev/null || fail "the vault didn't take the changed login"
+"$BOX" login example.com --cancel >/dev/null
+[ "$("$BOX" secret find example.com)" = '{"name": "example.com", "host": "example.com", "username": true, "totp": false}' ] || fail "secret find: $("$BOX" secret find example.com)"
+[ -z "$("$BOX" secret find example.org)" ] || fail "secret find listed another site's login"
+"$BOX" login example.com --wait 0 >"$WORK/saved.out" 2>&1 || fail "login asked although a login is saved"
+grep "the user isn't needed" "$WORK/saved.out" >/dev/null || fail "login didn't use the saved login: $(cat "$WORK/saved.out")"
+result "() => { document.querySelector('input').value = ''; return 'emptied' }" >/dev/null   # typing adds to what is there
+pw click "$user" >/dev/null; "$BOX" login example.com --username
+pw click "$pass" >/dev/null; "$BOX" login example.com --password --no-enter
+typed=$(result "() => btoa(document.querySelector('input').value + ' ' + document.querySelector('[type=password]').value)")
+[ "$typed" = "\"$(printf 'kept@example.com %s' "$(cat keep.txt)" | base64 | tr -d '\n')\"" ] || fail "the saved login was typed wrong"
+result "() => { document.querySelector('[type=password]').value = ''; return 'emptied' }" >/dev/null
+
+step "a new account gets a password from the box"
+rc=0; "$BOX" login example.com --again --new-account --for "Globex" --wait 0 >/dev/null 2>&1 || rc=$?
+[ "$rc" = 75 ] || fail "--new-account: exit $rc"
+answer '{"username": "new@example.com", "create": true}' | grep '"saved":true' >/dev/null || fail "the new password wasn't saved"
+"$BOX" secret list | grep -x "Globex (example.com)" >/dev/null || fail "the new account isn't in the vault"
+for n in 1 2; do   # the password, then the field that repeats it: once held, once from the vault
+  pw click "$pass" >/dev/null; "$BOX" login example.com --for Globex --password --no-enter
+  got=$(result "() => { const f = document.querySelector('[type=password]'); window.made = window.made || f.value; const ok = f.value.length + ' ' + (f.value === window.made); f.value = ''; return ok }")
+  [ "$got" = '"20 true"' ] || fail "new password, typing $n: $got"
+done
+"$BOX" secret rm "Globex (example.com)" >/dev/null; "$BOX" secret rm example.com >/dev/null
+
+step "a kept sign-in: noticed while it lasts and when it ends"
+export BOX_SESSIONS_FILE="$WORK/sessions.json"
+"$BOX" sessions keep https://example.com/ --as "Example" | grep 'keeping the sign-in' >/dev/null || fail "sessions keep"
+"$BOX" sessions check example.com | grep 'signed in' >/dev/null || fail "sessions check"
+"$BOX" sessions list --json | python3 -c 'import json, sys; s, = json.load(sys.stdin); assert s["state"] == "in" and s["name"] == "Example" and "seen" not in s'
+tabs=$(curl -sf "http://127.0.0.1:$BOX_CDP_PORT/json/list" | python3 -c 'import json, sys; print(sum(t["url"] == "https://example.com/" for t in json.load(sys.stdin)))')
+[ "$tabs" = 1 ] || fail "the check left its tab open"
+
 step "login refuses a site with no page (exit 5), and asks no one with no phone paired (exit 8)"
 rc=0; "$BOX" login nowhere.example || rc=$?
 [ "$rc" = 5 ] || fail "no page: exit $rc, not 5"

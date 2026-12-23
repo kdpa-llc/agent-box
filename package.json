@@ -23,6 +23,8 @@
     "agent-box-door.plist",
     "box-broker.mjs",
     "box-broker-push.mjs",
+    "box-sessions.mjs",
+    "box-vault-logins.py",
     "agent-box-broker.plist",
     "app/",
     "desktop/",
@@ -33,6 +35,7 @@
     "test": "tests/smoke.sh",
     "test:broker": "node tests/broker-check.mjs",
     "test:app": "node tests/app-check.mjs",
+    "test:sessions": "node tests/sessions-check.mjs",
     "check:release-notes": "node scripts/check-release-notes.mjs",
     "prepare": "husky || true",
     "update:seccomp": "node scripts/update-seccomp.mjs"

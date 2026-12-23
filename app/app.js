@@ -12,7 +12,7 @@ let requestsView = null;   // kept while paired, so a half-typed card survives a
 let cards = new Map();
 const completed = new Set();
 let registration;
-const kindNames = { credentials: 'Sign in', code: 'Code', handoff: 'Your turn', approval: 'Permission' };
+const kindNames = { credentials: 'Sign in', code: 'Code', link: 'Link', device: 'Approve on your device', handoff: 'Your turn', approval: 'Permission' };
 const endings = { done: 'used', unused: 'not used', denied: 'denied', expired: 'expired', cancelled: 'withdrawn',
   approved: 'allowed once', handled: 'finished in live view' };
 // A desktop with just a keyboard can report no pointing device at all.
@@ -63,9 +63,12 @@ async function api(path, body, signal) {
   return data;
 }
 function failure(error) {
+  if (error.code === 'answering') return 'The last answer is still on its way. Give it a moment.';
   if (error.status === 409) return 'This request was already answered or withdrawn.';
   if (error.status === 404) return 'This request is gone. You can wait for a new one.';
   if (error.status === 422) return 'Check the fields and try again.';
+  if (error.code === 'not_saved') return 'The box could not save the new password, so nothing was sent. Try again.';
+  if (error.code === 'not_opened') return 'The box could not open the link. Try again.';
   if (error.status) return 'That did not work. Try again.';
   return unreachable + ' Try again.';
 }
@@ -182,19 +185,23 @@ function liveView(remote, host = location.hostname) {
 
 function card(request) {
   const node = el('article', undefined, 'card'); node.id = request.id; node.tabIndex = -1;
-  const approval = request.kind === 'approval', handoff = request.kind === 'handoff';
-  const canType = request.kind === 'credentials' || request.kind === 'code';
+  const approval = request.kind === 'approval', device = request.kind === 'device';
+  const handoff = request.kind === 'handoff' || device;
+  const canType = ['credentials', 'code', 'link'].includes(request.kind);
   const url = approval ? null : liveView(request.viewerUrl);
   const heading = el('div', undefined, 'card-heading');
   const expiry = el('span', '', 'expiry'); expiry.dataset.expires = request.expiresAt;
-  heading.append(el('div', kindNames[request.kind], 'kind'), expiry);
+  heading.append(el('div', request.newAccount ? 'New account' : kindNames[request.kind], 'kind'), expiry);
   node.append(heading, el('h2', request.site));
   if (request.page?.title) node.append(el('div', request.page.title, 'page-title'));
   if (request.page?.url) node.append(el('p', request.page.url, 'address'));
+  if (request.account) node.append(el('p', 'Account: ' + request.account, 'meta'));
   if (request.agent) node.append(el('p', 'Requested by ' + request.agent, 'meta'));
   const form = el('form'), entry = el('div'), fields = {};
   form.append(entry);
+  let create = null, keep = null;
   if (request.kind === 'credentials') {
+    if (request.note) entry.append(el('p', request.note, 'action'));
     fields.username = input(entry, request.id + '-username', 'Username or email', { autocomplete: 'username', autocapitalize: 'none', autocorrect: 'off', spellcheck: 'false', maxlength: '1024', enterkeyhint: 'next' });
     fields.password = input(entry, request.id + '-password', 'Password', { type: 'password', autocomplete: 'current-password', spellcheck: 'false', maxlength: '1024', enterkeyhint: 'send' });
     const reveal = button('Show password', 'quiet reveal', () => {
@@ -202,12 +209,28 @@ function card(request) {
       reveal.textContent = show ? 'Hide password' : 'Show password'; reveal.setAttribute('aria-pressed', String(show));
     });
     reveal.setAttribute('aria-pressed', 'false');
-    const passwordLabel = entry.querySelectorAll('label')[1];
+    const passwordLabel = entry.querySelector(`label[for="${fields.password.id}"]`);
     const row = el('div', undefined, 'field-heading');
     entry.insertBefore(row, passwordLabel); row.append(passwordLabel, reveal);
-    entry.append(el('p', 'Search your password manager for ' + request.site + '. The box uses this login once.', 'hint'));
+    const tick = (id, text) => {
+      const line = el('label', undefined, 'check'), box = el('input'); box.type = 'checkbox'; box.id = request.id + id;
+      line.append(box, el('span', text)); entry.append(line); return box;
+    };
+    keep = tick('-keep', 'Save it in the box, so the next sign-in here doesn’t need me');
+    const hint = el('p', 'Search your password manager for ' + request.site + '. Unless you save it, the box uses this login once.', 'hint');
+    if (request.newAccount) {
+      create = tick('-create', 'Create the account for me. The box makes a password and saves it');
+      create.checked = true;
+      const show = () => {
+        row.hidden = fields.password.hidden = keep.parentNode.hidden = create.checked;
+        if (create.checked) fields.password.value = '';
+        hint.textContent = create.checked ? 'Give the email address for the account.' : 'Already have an account here? Send its login.';
+      };
+      create.addEventListener('change', show); show();
+    }
+    entry.append(hint);
     fields.username.addEventListener('keydown', event => {
-      if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); fields.password.focus(); }
+      if (event.key === 'Enter' && !event.isComposing && !fields.password.hidden) { event.preventDefault(); fields.password.focus(); }
     });
   } else if (request.kind === 'code') {
     fields.code = input(entry, request.id + '-code', 'Code', { autocomplete: 'one-time-code', inputmode: 'numeric', autocapitalize: 'none', autocorrect: 'off', spellcheck: 'false', maxlength: '1024', enterkeyhint: 'send' });
@@ -218,6 +241,17 @@ function card(request) {
     const heading = el('div', undefined, 'field-heading');
     const label = entry.querySelector('label'); entry.insertBefore(heading, label); heading.append(label, letters);
     entry.append(el('p', 'The box uses the code once.', 'hint'));
+  } else if (request.kind === 'link') {
+    fields.link = input(entry, request.id + '-link', 'Link from the email', { type: 'url', autocomplete: 'off', autocapitalize: 'none', autocorrect: 'off', spellcheck: 'false', maxlength: '4096', enterkeyhint: 'send' });
+    entry.append(el('p', 'Hold the button in the email, copy its link and paste it here. The box opens it.', 'hint'));
+  } else if (device) {
+    entry.append(el('p', request.note, 'action'));
+    if (request.show) entry.append(el('p', request.show, 'show'));
+    if (/^https:\/\//.test(request.openUrl || '')) {
+      const go = el('a', 'Open ' + new URL(request.openUrl).hostname, 'live'); go.href = request.openUrl; go.target = '_blank'; go.rel = 'noopener noreferrer';
+      entry.append(go);
+    }
+    entry.append(el('p', 'Tap Done when you have approved it.', 'hint'));
   } else if (approval) {
     entry.append(el('p', request.note, 'action'), el('p', 'Allow this action once. No login details will be sent.', 'hint'));
   } else {
@@ -233,11 +267,12 @@ function card(request) {
   form.append(msg, actions);
   const manual = el('div', undefined, 'manual');
   const done = button('I finished in live view', 'primary', () => submit('handled'));
-  const required = fields.password || fields.code;
-  const update = () => { if (!node.dataset.busy && !node.dataset.answered) send.disabled = entry.hidden || (!!required && !required.value); };
+  const required = () => create?.checked ? fields.username : fields.password || fields.code || fields.link;
+  const update = () => { if (!node.dataset.busy && !node.dataset.answered) send.disabled = entry.hidden || (!!required() && !required().value); };
   if (url) {
     const link = el('a', 'Open live view', 'live'); link.href = url; link.target = '_blank'; link.rel = 'noopener noreferrer';
-    if (handoff) entry.append(link);
+    if (device) form.append(link);
+    else if (handoff) entry.append(link);
     else if (canType) {
       const showManual = active => {
         if (node.dataset.busy) return;
@@ -264,6 +299,8 @@ function card(request) {
     try {
       const body = action !== 'answer' ? {} : approval ? { allow: true } :
         Object.fromEntries(Object.entries(fields).map(([key, field]) => [key, field.value]));
+      if (action === 'answer' && create?.checked) { body.create = true; delete body.password; }
+      else if (action === 'answer' && keep?.checked) body.save = true;
       await api('requests/' + encodeURIComponent(request.id) + '/' + action, body);
       completed.add(request.id); node.dataset.answered = 'true';
       clearValues(form);
@@ -274,7 +311,7 @@ function card(request) {
       delete node.dataset.busy;
       if (error.status === 401) return;
       msg.textContent = failure(error);
-      if (error.status === 404 || error.status === 409) {
+      if (error.status === 404 || (error.status === 409 && error.code !== 'answering')) {
         node.dataset.answered = 'true'; clearValues(form); form.replaceChildren(msg);
       } else { update(); done.disabled = deny.disabled = false; }
     }
@@ -283,7 +320,7 @@ function card(request) {
     event.preventDefault();
     if (!canType || entry.hidden) return;
     // Return on the username goes to the password, not to a Send with no password.
-    if (fields.password && !fields.password.value) { fields.password.focus(); return; }
+    if (fields.password && !create?.checked && !fields.password.value) { fields.password.focus(); return; }
     if (!send.disabled) submit('answer');
   });
   node.append(form); return node;
@@ -361,9 +398,19 @@ function updateRequests() {
     list.append(empty);
   }
   const history = requestsView.querySelector('#history'); history.replaceChildren(el('h3', 'Recent'));
+  if (state.sessions?.length) {
+    const kept = [el('h3', 'Sign-ins the box keeps')];
+    for (const one of state.sessions) {
+      const row = el('p', undefined, 'history');
+      const when = one.checkedAt ? new Date(one.checkedAt).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '';
+      row.append(el('strong', one.name || one.site), el('span', `${one.state === 'out' ? 'signed out' : 'signed in'}${when ? ' · checked ' + when : ''}`));
+      kept.push(row);
+    }
+    history.prepend(...kept);
+  }
   if (!state.history.length) history.append(el('p', 'No requests yet.', 'subtle'));
   for (const entry of state.history) {
-    const ending = entry.kind === 'handoff' && entry.status === 'done' ? 'done' : endings[entry.status] || entry.status;
+    const ending = ['handoff', 'device', 'link'].includes(entry.kind) && entry.status === 'done' ? 'done' : endings[entry.status] || entry.status;
     const when = new Date(entry.at).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
     const row = el('p', undefined, 'history');
     row.append(el('strong', entry.site), el('span', `${kindNames[entry.kind]} · ${ending} · ${when}`));
