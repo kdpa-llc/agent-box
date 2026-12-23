@@ -676,7 +676,7 @@ case "${1:-help}" in
           # Paths go in XML-escaped, and with sed's own specials escaped, so one with & or < stays itself.
           pv() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/[\\&|]/\\&/g'; }
           sed -e "s|__LABEL__|$BROKER|" -e "s|__NODE__|$(pv "$node")|" -e "s|__HERE__|$(pv "$HERE")|" -e "s|__PATH__|$(pv "$path")|" \
-              -e "s|__DIR__|$(pv "$BROKER_DIR")|" -e "s|__PORT__|$BROKER_PORT|" -e "s|__CDP_PORT__|$CDP_PORT|" -e "s|__VIEW_PORT__|$VIEW_PORT|" \
+              -e "s|__DIR__|$(pv "$BROKER_DIR")|" -e "s|__PORT__|$BROKER_PORT|" -e "s|__CDP_PORT__|$CDP_PORT|" -e "s|__VIEW_PORT__|$VIEW_PORT|" -e "s|__GATE_PORT__|${BOX_BROKER_VIEW_PORT:-6071}|" \
               -e "s|__MEMORY__|$(pv "${BOX_MEMORY:-2G}")|" -e "s|__SESSIONS__|$(pv "$SESSIONS")|" \
               -e "s|__LOG__|$(pv "$HOME/Library/Logs/agent-box-broker.log")|g" "$HERE/agent-box-broker.plist" > "$BROKER_PLIST"
           launchctl bootstrap "gui/$(id -u)" "$BROKER_PLIST"

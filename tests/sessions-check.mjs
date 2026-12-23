@@ -117,3 +117,5 @@ try {
   site.close(); site.closeAllConnections();
   rmSync(TMP, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 }
+// Chrome's updater can outlive it and hold this process's pipe open.
+process.exit();

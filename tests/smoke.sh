@@ -145,7 +145,8 @@ step "login: a fake phone answers, and the login lands in tab A once"
 # A broker of its own, on a free port with its own folder (short: socket paths max 104 bytes).
 BOX_BROKER_DIR=$(mktemp -d /tmp/abx.XXXXXX)
 BOX_BROKER_PORT=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-export BOX_BROKER_DIR BOX_BROKER_PORT
+BOX_BROKER_VIEW_PORT=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+export BOX_BROKER_DIR BOX_BROKER_PORT BOX_BROKER_VIEW_PORT
 api="http://127.0.0.1:$BOX_BROKER_PORT"
 "$BOX" broker run >"$WORK/broker.log" 2>&1 &
 BROKER_PID=$!
@@ -232,10 +233,28 @@ export BOX_SESSIONS_FILE="$WORK/sessions.json"
 tabs=$(curl -sf "http://127.0.0.1:$BOX_CDP_PORT/json/list" | python3 -c 'import json, sys; print(sum(t["url"] == "https://example.com/" for t in json.load(sys.stdin)))')
 [ "$tabs" = 1 ] || fail "the check left its tab open"
 
+step "the gate shows the live view to a paired device only"
+gate="http://127.0.0.1:$BOX_BROKER_VIEW_PORT"
+http() { curl -s -o /dev/null -m 5 -w '%{http_code}' "$@" || true; }
+desktop() {   # opens the desktop's own connection with these cookies; 101 means it is open
+  http --http1.1 -H "Origin: $gate" -H "Cookie: $1" -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
+    -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: c21va2UtdGVzdC1zbW9rZQ==' -H 'Sec-WebSocket-Protocol: binary' "$gate/websockify"
+}
+[ "$(http "$gate/")" = 401 ] || fail "the gate let a stranger in"
+ticket=$(phone -d '{}' "$api/api/viewer" | python3 -c 'import json, sys; print(json.load(sys.stdin)["ticket"])')
+curl -sf -D "$WORK/gate.head" -o /dev/null -H 'Content-Type: application/json' -H "Origin: $gate" -d "{\"ticket\": \"$ticket\"}" "$gate/.agent-box/open"
+pass_cookie=$(sed -n 's/^[Ss]et-[Cc]ookie: \(__Host-abx_gate=[^;]*\).*/\1/p' "$WORK/gate.head")
+[ -n "$pass_cookie" ] || fail "the ticket gave no cookie"
+curl -sf -D "$WORK/view.head" -o /dev/null -H "Cookie: $pass_cookie" "$gate/" || fail "the viewer didn't open with the pass"
+view_cookie=$(sed -n 's/^[Ss]et-[Cc]ookie: \(abx_vnc=[^;]*\).*/\1/p' "$WORK/view.head")
+[ "$(desktop "$view_cookie")" = 401 ] || fail "the desktop opened without the pass"
+[ "$(desktop "$pass_cookie; $view_cookie")" = 101 ] || fail "the desktop didn't open with the pass"
+
 step "login refuses a site with no page (exit 5), and asks no one with no phone paired (exit 8)"
 rc=0; "$BOX" login nowhere.example || rc=$?
 [ "$rc" = 5 ] || fail "no page: exit $rc, not 5"
 "$BOX" broker unpair --all >/dev/null
+[ "$(http -H "Cookie: $pass_cookie" "$gate/")" = 401 ] || fail "unpairing didn't end the live view"
 rc=0; "$BOX" login example.com || rc=$?
 [ "$rc" = 8 ] || fail "no phone: exit $rc, not 8"
 kill "$BROKER_PID"; BROKER_PID=""

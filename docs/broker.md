@@ -32,6 +32,8 @@ The app handles six kinds of request.
 - **App listener**: HTTP on `127.0.0.1:$BOX_BROKER_PORT` (default 6070). It serves the app's
   files and `/api/*`. Tailscale Serve publishes it to the user's own devices:
   `tailscale serve --bg --https=8444 http://127.0.0.1:6070`.
+- **Gate to the viewer**: HTTP on `127.0.0.1:$BOX_BROKER_VIEW_PORT` (default 6071). It passes a browser
+  on to the viewer only when a paired device let it in (see "The viewer gate").
 - **Agent listener**: HTTP on a Unix socket, `$BOX_BROKER_DIR/agent.sock` (mode 600). Only programs
   of the same user can reach it. Web pages and other devices can't, so they can't create requests.
 - **State**: `$BOX_BROKER_DIR/state.json` (mode 600, folder mode 700). `BOX_BROKER_DIR` defaults to
@@ -216,6 +218,7 @@ a device for any other agent: with nothing else paired, that agent gets 409 `no_
 {
   "rev": 42,
   "localViewerPort": 6080,
+  "viewerGate": true,
   "version": "1.5.0",
   "device": { "id": "d_p4q8", "name": "iPhone", "agents": null },
   "push": { "publicKey": "<base64url P-256 point>", "subscribed": true },
@@ -257,6 +260,10 @@ Other values are at most 1024 characters. Returns `{ "ok": true }`, and for `cre
 request. It returns `{ "ok": true }` and ends the request without holding or typing a value.
 Opening the viewer alone has no effect on the request.
 
+**`POST /api/viewer`** `{ "code"?: true }` lets one browser in to the viewer. It returns
+`{ "ticket", "seconds" }`, or `{ "code", "seconds" }` with eight characters for the user to type. 403
+`forbidden` for a program's screen, 404 `not_found` when the gate is off (`viewerGate` is false).
+
 **`POST /api/push/subscribe`** `{ "subscription": <PushSubscription.toJSON()> }` returns
 `{ "ok": true }`. The endpoint must be `https` on a known push service: `*.push.apple.com`,
 `fcm.googleapis.com`, `*.push.services.mozilla.com`, `*.notify.windows.com`, plus the hosts in
@@ -274,6 +281,27 @@ Static files: `GET /` is `index.html`, and `GET /<name>` serves the files of `ap
 `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and, for HTML,
 `Content-Security-Policy: default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`.
 So the app has no inline scripts or styles and loads nothing from other sites.
+
+## The viewer gate
+
+The viewer has no password of its own: it trusts whoever reaches port 6080 on this machine. The gate,
+on port 6071, is what to publish where people other than the user can connect.
+
+- A browser that comes for the first time gets a page that asks for a code, with status 401. Nothing it
+  sends reaches the viewer.
+- The app puts a ticket in its live view link, `https://<host>:8443/#gate=<ticket>`. The page takes the
+  ticket out of the address and sends it to `POST /.agent-box/open` as `{ "ticket" }`. For another
+  browser, the user gets a code in the app's settings and types it there, sent as `{ "code" }`.
+- Both work once, for `BOX_BROKER_PAIR_MINUTES`. Five wrong codes end a code. A new code replaces the
+  last one. The answer is 403 `bad_code`, or 429 `too_many_tries`.
+- The browser then holds the cookie `__Host-abx_gate` (`HttpOnly`, `Secure`, `SameSite=Lax`). Because of
+  `Secure`, the gate needs HTTPS in front. `state.json` keeps the cookie's hash with the device that let
+  the browser in, for at most 10 browsers each.
+- A browser stays let in for 30 days after its last visit. Unpairing the device ends that at once and
+  closes its open live views.
+- The gate removes its cookie before it passes a request on, and opens the desktop's WebSocket only when
+  `Origin` matches `Host`. It keeps `Host` as it came, so the proxy in front must too.
+- When its port is in use, the broker logs that and runs without the gate.
 
 ## Push notifications
 
@@ -429,6 +457,7 @@ four into the launch agent, with `BOX_SESSIONS_FILE` and `BOX_MEMORY`, because t
 | `BOX_BROKER_PORT`              | 6070                                              |
 | `BOX_CDP_PORT`                 | 9222, the box's browser control                   |
 | `BOX_VIEW_PORT`                | 6080, the local viewer                            |
+| `BOX_BROKER_VIEW_PORT`         | 6071, the gate to the viewer; 0 switches it off   |
 | `BOX_BROKER_HOLD_SECONDS`      | 300, how long a username and password are held    |
 | `BOX_BROKER_CODE_HOLD_SECONDS` | 120, how long a code is held                      |
 | `BOX_BROKER_REQUEST_MINUTES`   | 30, how long a request waits for the user        |
@@ -467,7 +496,8 @@ itself. Enter advances from username to password. On iPhone it works as a Home S
   - `handoff`: the note, Open live view (when `viewerUrl` is set), Done and Can't.
   - Each card shows when it expires. A notification opens `/#/r/<id>`, which brings that card
     into view.
-- **Settings**: notifications (turn on, send a test), the device's name, Unpair, the version.
+- **Settings**: notifications (turn on, send a test), a code for the live view in another browser (when
+  `viewerGate` is true), the device's name, Unpair, the version.
 
 The app keeps its token in `localStorage` under `agentbox.token`. It keeps no value anywhere: it
 clears a form as soon as it is sent, and never puts a value in an address or in storage. It follows
@@ -485,5 +515,7 @@ and `notificationclick` (focuses the app and goes to the link, or opens it). It 
 - A login in the vault can be typed by any program running as the same user, on its own site only.
   Save the logins you would let an agent use without asking.
 - An address opened with `--link` is one the user sent. The broker checks only that it is `https`.
-- Anyone with a paired device can answer requests. Pairing needs a code that only a program on the
+- Anyone who can reach port 6080 can use the viewer. On this machine that is every program. Publish the
+  gate instead where other people can connect.
+- Anyone with a paired device can answer requests, and can open the viewer through the gate. Pairing needs a code that only a program on the
   machine can make.

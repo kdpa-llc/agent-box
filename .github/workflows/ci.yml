@@ -42,6 +42,12 @@ jobs:
       - name: Check the login broker
         run: npm run test:broker
 
+      - name: Check the gate to the viewer
+        run: npm run test:gate
+
+      - name: Check kept sign-ins
+        run: npm run test:sessions
+
       - name: Check release notes
         run: npm run check:release-notes
 
@@ -75,7 +81,7 @@ jobs:
           files = {f["path"] for f in package["files"]}
           need = {"agent-box", "Containerfile", "entrypoint.sh", "box-vault", "box-type", "box-tidy", "box-viewer", "box-quit-browser",
                   "desktop/kasmvnc.yaml", "chromium-seccomp.json", "skills/agent-box/SKILL.md", "LICENSE", "README.md",
-                  "box-broker.mjs", "box-broker-push.mjs", "agent-box-broker.plist", "app/index.html", "app/app.js"}
+                  "box-broker.mjs", "box-broker-push.mjs", "box-broker-gate.mjs", "agent-box-broker.plist", "app/index.html", "app/app.js"}
           need |= {os.path.join(root, name) for root, _, names in os.walk("app") for name in names}
           missing = need - files
           assert not missing, f"missing from the package: {sorted(missing)}"

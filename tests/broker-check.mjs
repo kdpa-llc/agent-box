@@ -119,7 +119,7 @@ const PORT = await freePort();
 const ORIGIN = `http://127.0.0.1:${PORT}`;
 const ENV = { ...process.env, BOX_BROKER_DIR: DIR, BOX_BROKER_PORT: String(PORT), BOX_CDP_PORT: String(cdp.address().port),
   BOX_BROKER_TYPE_CMD: STANDIN, BOX_BROKER_BOX_CMD: STANDIN, BOX_BROKER_APP_DIR: APP, BOX_BROKER_PUSH_HOSTS: '127.0.0.1',
-  BOX_SESSIONS_FILE: SESSIONS_FILE, BOX_VIEW_PORT: '6680', BOX_BROKER_APP_URL: '', BOX_BROKER_VIEWER_URL: '', AGENT_BOX_AS: '' };
+  BOX_SESSIONS_FILE: SESSIONS_FILE, BOX_VIEW_PORT: '6680', BOX_BROKER_VIEW_PORT: '0', BOX_BROKER_APP_URL: '', BOX_BROKER_VIEWER_URL: '', AGENT_BOX_AS: '' };
 
 // --- talking to the broker ------------------------------------------------------
 
@@ -326,7 +326,7 @@ try {
 
   p = await phone('GET', '/api/state', { token: PHONE });
   assert.equal(p.status, 200);
-  assert.deepEqual(Object.keys(p.data).sort(), ['device', 'history', 'localViewerPort', 'push', 'requests', 'rev', 'sessions', 'version']);
+  assert.deepEqual(Object.keys(p.data).sort(), ['device', 'history', 'localViewerPort', 'push', 'requests', 'rev', 'sessions', 'version', 'viewerGate']);
   assert.equal(p.data.localViewerPort, 6680);
   r = await client(['status'], { BOX_BROKER_APP_URL: 'https://mac.example.ts.net:8444/' });
   assert.ok(r.out.includes(ORIGIN) && r.out.includes('https://mac.example.ts.net:8444/'));

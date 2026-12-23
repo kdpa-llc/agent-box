@@ -47,7 +47,7 @@ function clearValues(root) { root.querySelectorAll('input').forEach(field => { f
 function forget() {
   token = null; state = null; generation++; poll?.abort(); localStorage.removeItem('agentbox.token');
   clearValues(main); if (requestsView) clearValues(requestsView);
-  requestsView = null; cards = new Map(); completed.clear(); target = null; view = ''; render(); notice();
+  requestsView = null; cards = new Map(); completed.clear(); target = null; ticket = null; viewCode = null; view = ''; render(); notice();
 }
 
 async function api(path, body, signal) {
@@ -183,6 +183,23 @@ function liveView(remote, host = location.hostname) {
   return remote === root ? root : null;
 }
 
+// Behind the gate, the viewer opens with a ticket in the link. It works once and is fetched before
+// the tap, because iPhone blocks a page that opens only after an answer came.
+let ticket = null;   // { ticket, until }
+let fetching = false, askAfter = 0;
+function liveLinks() {
+  const links = document.querySelectorAll('a[data-view]');
+  const good = !!ticket && ticket.until > Date.now();
+  for (const link of links) {
+    const url = link.dataset.view + (good ? '#gate=' + ticket.ticket : '');
+    if (link.href !== url) link.href = url;
+  }
+  if (!state?.viewerGate || local || !links.length || good || fetching || document.hidden || Date.now() < askAfter) return;
+  fetching = true;
+  api('viewer', {}).then(made => { ticket = { ticket: made.ticket, until: Date.now() + (made.seconds - 60) * 1000 }; },
+    () => {}).finally(() => { fetching = false; askAfter = Date.now() + 5000; liveLinks(); });
+}
+
 function card(request) {
   const node = el('article', undefined, 'card'); node.id = request.id; node.tabIndex = -1;
   const approval = request.kind === 'approval', device = request.kind === 'device';
@@ -271,6 +288,8 @@ function card(request) {
   const update = () => { if (!node.dataset.busy && !node.dataset.answered) send.disabled = entry.hidden || (!!required() && !required().value); };
   if (url) {
     const link = el('a', 'Open live view', 'live'); link.href = url; link.target = '_blank'; link.rel = 'noopener noreferrer';
+    link.dataset.view = url;
+    link.addEventListener('click', () => setTimeout(() => { ticket = null; askAfter = 0; liveLinks(); }, 500));
     if (device) form.append(link);
     else if (handoff) entry.append(link);
     else if (canType) {
@@ -346,6 +365,7 @@ function countdown() {
     node.textContent = seconds ? `Expires in ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}` : 'Expired';
   });
   for (const node of cards.values()) node.update?.();
+  liveLinks();
 }
 // A notification's link, #/r/<id>, brings its card into view once. The address goes back to the
 // list at once, so a later update doesn't pull the focus out of the card he is typing in. The
@@ -417,8 +437,26 @@ function updateRequests() {
     history.append(row);
   }
 }
+// Another browser opens the live view with a code from here. Settings is rebuilt with every change,
+// so the code is kept outside it for as long as it works.
+let viewCode = null;   // { code, until }
+function viewPanel() {
+  const box = el('section', undefined, 'panel');
+  box.append(el('h2', 'Live view in another browser'));
+  const message = status('', 'message error');
+  if (viewCode && viewCode.until > Date.now()) {
+    box.append(el('p', `${viewCode.code.slice(0, 4)} ${viewCode.code.slice(4)}`, 'show'),
+      el('p', 'Type it on the live view page within 10 minutes. It works once.', 'subtle'));
+  } else box.append(el('p', 'A browser asks for a code the first time it opens the live view.', 'subtle'));
+  box.append(button(viewCode ? 'Get a new code' : 'Get a code', 'quiet', async () => {
+    try { const made = await api('viewer', { code: true }); viewCode = { code: made.code, until: Date.now() + made.seconds * 1000 }; render(); }
+    catch (error) { if (error.status !== 401) message.textContent = failure(error); }
+  }), message);
+  return box;
+}
 function settings() {
   const page = el('div'); page.append(el('h1', 'Settings'), pushPanel(true));
+  if (state.viewerGate) page.append(viewPanel());
   const info = el('section', undefined, 'panel'); info.append(el('h3', state.device.name), el('p', 'Version ' + state.version, 'subtle'));
   const message = status('', 'message error');
   // Unpairing can only be undone with a new code from the computer, so it takes two taps.

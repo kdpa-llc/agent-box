@@ -134,6 +134,8 @@ playwright-cli -s=my-task detach              # leaves the browser running for o
   /Applications/Tailscale.app/Contents/MacOS/Tailscale serve --bg --https=8443 http://127.0.0.1:6080
   ```
 
+  Everyone your tailnet lets reach this port can use the viewer, because it has no password. To limit it to [paired devices](#pair-your-devices), publish port 6071 in place of 6080. The app's live view link then opens it, and any other browser asks for a code once.
+
   `agent-box url` prints the phone address. Turn the phone sideways for a bigger view; the keyboard button is in the side bar.
 - **Open the viewer when the box is off (macOS):** run `agent-box door on` once. It adds a 15 MB login service on port 6080 that starts the box when the address is opened, and shows a "Starting…" page meanwhile. The box's own viewer moves to port 6090. Without it, the address only works while the box runs. `agent-box door off` removes it.
 
@@ -155,6 +157,14 @@ For access from your phone or another computer, run the following command once o
 ```
 
 Open the Tailscale address from `agent-box broker status`. On iPhone use Safari, then Share and Add to Home Screen. **Open the Home Screen app before pairing** so it can receive notifications. The [viewer](#-watch-and-take-over) has its own Tailscale setup on port 8443.
+
+### Use another VPN, such as WireGuard
+
+The app works at any `https` address that leads to port 6070 and keeps the `Host` header. HTTPS is needed for notifications and the Home Screen app.
+
+- Publish the live view from port **6071**, on port 8443 of the same host name. It opens for paired devices only. Never publish port 6080 where others can connect.
+- If you use Tailscale too, keep its name. Let your VPN's DNS point the name at this machine, and end TLS here with the certificate from `tailscale cert`. The same Home Screen app then works on both, paired once.
+- Let in only your VPN and home network, not the internet.
 
 ### Answer a request
 

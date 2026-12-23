@@ -7,7 +7,8 @@
 //
 //   box-broker run                   the service: the phone app and /api/* on
 //                                    127.0.0.1:$BOX_BROKER_PORT, the agent API on
-//                                    $BOX_BROKER_DIR/agent.sock
+//                                    $BOX_BROKER_DIR/agent.sock, and the gate to the viewer,
+//                                    for paired devices, on 127.0.0.1:$BOX_BROKER_VIEW_PORT
 //   box-broker login <site> [...]    what `agent-box login` runs: a login saved in the box's
 //                                    vault first, and only then a request to the user
 //   box-broker status | pair | unpair <id>|--all | test | start | stop | url | doctor | ping
@@ -20,6 +21,7 @@ import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { GATE_PATH, viewerGate } from './box-broker-gate.mjs';
 import { publicKeyOf, pushAllowed, sendPush, subscriptionKeysOk, vapidKeys } from './box-broker-push.mjs';
 
 if (Number(process.versions.node.split('.')[0]) < 20) {
@@ -39,6 +41,7 @@ const PIDFILE = join(DIR, 'broker.pid');
 const LOGFILE = join(DIR, 'broker.log');
 const PORT = Math.trunc(number(env.BOX_BROKER_PORT, 6070));
 const VIEW_PORT = Math.trunc(number(env.BOX_VIEW_PORT, 6080));
+const GATE_PORT = Math.trunc(number(env.BOX_BROKER_VIEW_PORT, 6071));   // the gate to the viewer; 0 switches it off
 const CDP = `http://127.0.0.1:${Math.trunc(number(env.BOX_CDP_PORT, 9222))}`;
 // Times. The defaults are the contract's; tests shorten them.
 const HOLD_MS = number(env.BOX_BROKER_HOLD_SECONDS, 300) * 1000;
@@ -46,6 +49,7 @@ const CODE_HOLD_MS = number(env.BOX_BROKER_CODE_HOLD_SECONDS, 120) * 1000;
 const REQUEST_MS = number(env.BOX_BROKER_REQUEST_MINUTES, 30) * 60_000;
 const SCREEN_MS = number(env.BOX_BROKER_SCREEN_SECONDS, 60) * 1000;   // how long a program's own screen counts as connected
 const PAIR_MS = number(env.BOX_BROKER_PAIR_MINUTES, 10) * 60_000;
+const VIEW_DAYS = 30;   // how long a browser stays let in to the viewer after its last visit
 const APP_DIR = resolve(env.BOX_BROKER_APP_DIR || join(HERE, 'app'));
 const TYPE_CMD = env.BOX_BROKER_TYPE_CMD || join(HERE, 'agent-box');
 const BOX_CMD = env.BOX_BROKER_BOX_CMD || join(HERE, 'agent-box');   // `agent-box exec`, for the hold
@@ -92,6 +96,8 @@ let state;               // what state.json holds: push keys, phones, history
 let rev = 1;             // grows with every change the app should see
 let pairing = null;      // { code, expiresAt, tries }; memory only
 const requests = [];     // memory only, values included
+let viewPasses = [];     // tickets and codes for the viewer: { hash, code, device, expiresAt, tries }; memory only
+let gate = null;         // the gate to the viewer, while it runs
 const waiters = new Set();
 const log = (...a) => console.error(new Date().toISOString(), 'agent-box broker:', ...a);
 
@@ -143,6 +149,7 @@ function loadState() {
 function changed() {
   rev++;
   for (const w of [...waiters]) if (w.ready()) w.finish();
+  gate?.recheck();   // an unpaired device's open live views end here
 }
 
 // Resolves when ready() holds, after ms, or when the asker hangs up. (The response's
@@ -593,7 +600,7 @@ const agentApi = handler(async (req, res) => {
   if (post && path === '/agent/type') return reply(res, 200, await typeValue(body));
   if (req.method === 'GET' && path === '/agent/status') {
     sweep();
-    return reply(res, 200, { version: VERSION, port: PORT, devices: state.devices.map(d => ({ id: d.id, name: d.name, agents: d.agents || null, push: !!d.push, lastSeenAt: d.lastSeenAt })),
+    return reply(res, 200, { version: VERSION, port: PORT, viewerGate: gate ? GATE_PORT : null, devices: state.devices.map(d => ({ id: d.id, name: d.name, agents: d.agents || null, push: !!d.push, lastSeenAt: d.lastSeenAt })),
       pending: requests.filter(r => r.status === 'pending').length });
   }
   if (post && path === '/agent/pair') {
@@ -631,16 +638,23 @@ const APP_FILES = new Map([
   ['/icon-512.png', ['icon-512.png', 'image/png']],
 ]);
 
+// The page a browser gets at the gate before it is let in, and what that page needs.
+const GATE_FILES = new Map([
+  ['gate.js', ['gate.js', 'text/javascript; charset=utf-8']],
+  ['app.css', APP_FILES.get('/app.css')],
+  ['icon-192.png', APP_FILES.get('/icon-192.png')],
+]);
+const GATE_PAGE = ['gate.html', 'text/html; charset=utf-8'];
+
 // Only the names above: nothing from the request reaches the file system.
-async function serveFile(req, res, path) {
-  const file = APP_FILES.get(path);
+async function serveFile(req, res, file, status = 200) {
   if (!file) refuse(404, 'not_found', 'no such file');
   if (req.method !== 'GET' && req.method !== 'HEAD') refuse(405, 'not_allowed', 'use GET');
   let content;
   try { content = await readFile(join(APP_DIR, file[0])); } catch { refuse(404, 'not_found', 'no such file'); }
   const headers = { ...SAFE_HEADERS, 'Content-Type': file[1], 'Content-Length': content.length };
   if (file[1].startsWith('text/html')) headers['Content-Security-Policy'] = CSP;
-  res.writeHead(200, headers);
+  res.writeHead(status, headers);
   res.end(req.method === 'HEAD' ? undefined : content);
 }
 
@@ -679,11 +693,79 @@ function originOf(req) {
 }
 
 function phoneState(device) {
-  return { rev, version: VERSION, localViewerPort: VIEW_PORT, device: { id: device.id, name: device.name, agents: device.agents || null },
+  return { rev, version: VERSION, localViewerPort: VIEW_PORT, viewerGate: !!gate && !device.agents, device: { id: device.id, name: device.name, agents: device.agents || null },
     push: { publicKey: publicKeyOf(state.vapid), subscribed: !!device.push },
     requests: requests.filter(r => r.status === 'pending' && covers(device, r.agent)).sort((a, b) => a.createdAt - b.createdAt).map(publicRequest),
     sessions: readSessions().map(({ site, name, url, state: status, checkedAt, okAt }) => ({ site, name, url, state: status, checkedAt, okAt })),
     history: state.history.filter(h => covers(device, h.agent)).slice(0, 30) };
+}
+
+// --- the gate to the viewer (box-broker-gate.mjs) ----------------------------------
+
+// A paired device lets a browser in with a ticket, which its app puts in the link, or with a code
+// to type in any other browser. Both work once. The browser then holds a cookie of its own, whose
+// hash is kept with the device: unpairing the device ends it.
+function viewPass(device, asCode) {
+  const now = Date.now();
+  const secret = asCode ? random(8, CODE_ALPHABET) : randomBytes(32).toString('base64url');
+  viewPasses = viewPasses.filter(p => p.expiresAt > now && !(asCode && p.code));   // one code at a time
+  const tickets = viewPasses.filter(p => !p.code && p.device === device.id);
+  if (!asCode && tickets.length >= 5) viewPasses = viewPasses.filter(p => p !== tickets[0]);
+  viewPasses.push({ hash: sha256(secret), code: asCode, device: device.id, expiresAt: now + PAIR_MS, tries: 0 });
+  return { [asCode ? 'code' : 'ticket']: secret, seconds: Math.round(PAIR_MS / 1000) };
+}
+
+function openView(body) {
+  const asCode = typeof body.code === 'string';
+  const given = asCode ? body.code.replace(/\s+/g, '').toUpperCase() : typeof body.ticket === 'string' ? body.ticket : '';
+  const now = Date.now();
+  const live = viewPasses.filter(p => p.code === asCode && p.expiresAt > now);
+  if (asCode && live.some(p => p.tries >= 5)) refuse(429, 'too_many_tries', 'too many wrong codes; get a new one in the app');
+  const pass = live.find(p => timingSafeEqual(p.hash, sha256(given)));
+  const device = pass && state.devices.find(d => d.id === pass.device);
+  if (!device) {
+    if (asCode) for (const p of live) p.tries++;
+    refuse(403, 'bad_code', 'that code or link is wrong, used or has expired');
+  }
+  viewPasses = viewPasses.filter(p => p !== pass);
+  const token = randomBytes(32).toString('base64url');
+  device.views = [...(device.views || []).filter(viewLives), { hash: sha256(token).toString('hex'), createdAt: now, lastSeenAt: now }].slice(-10);
+  save();
+  return token;
+}
+
+const viewLives = v => Date.now() - v.lastSeenAt < VIEW_DAYS * 86_400_000;
+
+function viewOf(token) {
+  if (!/^[A-Za-z0-9_-]{43}$/.test(token)) return null;
+  const hash = sha256(token);
+  let found = null;
+  for (const d of state.devices) for (const v of d.views || []) if (timingSafeEqual(hash, Buffer.from(v.hash, 'hex')) && viewLives(v)) found = v;
+  if (found && Date.now() - found.lastSeenAt > 3_600_000) { found.lastSeenAt = Date.now(); save(); }
+  return found;
+}
+
+function startGate() {
+  const made = viewerGate({ viewPort: VIEW_PORT, keepSeconds: VIEW_DAYS * 86_400, handler, refuse, view: viewOf,
+    valid: v => state.devices.some(d => d.views?.includes(v)),
+    page: (req, res) => serveFile(req, res, GATE_PAGE, 401),
+    away(req, res) {
+      const body = '<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><title>Live view</title><link rel="stylesheet" href="' + GATE_PATH + 'app.css"><main><h1>The box is off</h1><p>It starts when an agent needs it. This page tries again by itself.</p></main>';
+      res.writeHead(502, { ...SAFE_HEADERS, 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': CSP, 'Content-Length': Buffer.byteLength(body), Refresh: '5' });
+      res.end(req.method === 'HEAD' ? undefined : body);
+    },
+    async own(req, res, path) {
+      if (req.method !== 'POST' || path !== 'open') return serveFile(req, res, GATE_FILES.get(path));
+      checkPost(req);
+      const token = openView(await readJson(req));
+      res.setHeader('Set-Cookie', made.cookie(token));
+      reply(res, 200, { ok: true });
+    } });
+  // The broker does its main work without the gate, so a port in use only costs the live view.
+  return new Promise(done => {
+    made.server.once('error', error => { log(`no gate to the viewer: can't listen on 127.0.0.1:${GATE_PORT} (${error.code})`); done(); });
+    made.server.listen(GATE_PORT, '127.0.0.1', () => { gate = made; done(); });
+  });
 }
 
 async function answer(r, body) {
@@ -737,7 +819,7 @@ async function answer(r, body) {
 
 const phoneApi = handler(async (req, res) => {
   const path = req.url.split('?')[0];
-  if (!path.startsWith('/api/')) return serveFile(req, res, path);
+  if (!path.startsWith('/api/')) return serveFile(req, res, APP_FILES.get(path));
   const post = req.method === 'POST';
   if (post) checkPost(req);
   const body = post ? await readJson(req) : null;
@@ -787,6 +869,11 @@ const phoneApi = handler(async (req, res) => {
       finish(r, 'handled');
     } else await answer(r, body);
     return reply(res, 200, { ok: true, ...(r.kind === 'credentials' ? { saved: r.saved } : {}) });
+  }
+  if (post && path === '/api/viewer') {
+    if (device.agents) refuse(403, 'forbidden', 'a program cannot let a browser in to the viewer');
+    if (!gate) refuse(404, 'not_found', 'the gate to the viewer is off');
+    return reply(res, 200, viewPass(device, body.code === true));
   }
   if (post && path === '/api/push/subscribe') {
     const sub = body.subscription;
@@ -841,6 +928,7 @@ async function runService() {
   chmodSync(SOCK, 0o600);
   phoneServer.listen(PORT, '127.0.0.1');
   await new Promise(r => phoneServer.once('listening', r));
+  if (GATE_PORT > 0) await startGate();
   const fd = openSync(PIDFILE, 'w', 0o600);
   writeSync(fd, `${process.pid}\n`);
   closeSync(fd);
@@ -854,6 +942,7 @@ async function runService() {
     clearInterval(ticker);
     clearInterval(keeper);
     for (const r of requests) dropValues(r);
+    gate?.close();
     for (const server of [agentServer, phoneServer]) { server.close(); server.closeAllConnections(); }
     // A typing under way has its value already. Let it end (at most 10 s), so it still
     // empties the password field; a service manager would kill it with the broker.
@@ -1188,6 +1277,7 @@ async function status() {
   if (published) console.log(`  Tailscale: ${appUrl()}`);
   if (!s.devices.some(d => !d.agents)) for (const line of pairingSteps(published)) console.log(`  ${line}`);
   else if (!published) console.log(`  To reach it from your phone, run once: ${serveCommand()}`);
+  if (s.viewerGate) console.log(`  live view, for paired devices only: port ${s.viewerGate}`);
   for (const d of s.devices) {
     const seen = d.lastSeenAt ? `, last seen ${minutes(Date.now() - d.lastSeenAt)} ago` : '';
     console.log(d.agents ? `  program: ${d.name} (${d.id}), only for agents named "${d.agents}..."${seen}`

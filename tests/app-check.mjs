@@ -281,7 +281,7 @@ process.stdin.on('end', () => {
       const port = probe.address().port; probe.close(); await once(probe, 'close');
       const sock = join(dir, 'b', 'agent.sock');
       children.push(spawn(process.execPath, [join(root, 'box-broker.mjs'), 'run'], { stdio: 'ignore', env: { ...process.env,
-        BOX_BROKER_DIR: join(dir, 'b'), BOX_BROKER_PORT: String(port), BOX_CDP_PORT: String(box.address().port),
+        BOX_BROKER_DIR: join(dir, 'b'), BOX_BROKER_PORT: String(port), BOX_BROKER_VIEW_PORT: '0', BOX_CDP_PORT: String(box.address().port),
         BOX_VIEW_PORT: '6680', BOX_BROKER_TYPE_CMD: standin, BOX_BROKER_APP_DIR: '', BOX_BROKER_APP_URL: '', AGENT_BOX_AS: '' } }));
       const agent = (method, path, body) => new Promise((resolve, reject) => {
         const data = body === undefined ? null : Buffer.from(JSON.stringify(body));
@@ -395,3 +395,5 @@ process.stdin.on('end', () => {
   // main process exits. Retry transient ENOTEMPTY on our temporary directory.
   await rm(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
 }
+// Chrome's updater can outlive it and hold this process's pipe open.
+process.exit();
